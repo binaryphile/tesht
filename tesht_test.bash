@@ -1325,7 +1325,10 @@ test_liveWorkers_lists_a_stopped_job() {
 
 # test_testFiles_ignores_the_callers_jobs verifies a caller that sourced tesht and
 # holds a background job of its own gets its results without waiting for that job,
-# and gets its own INT trap back.
+# and gets its own TERM trap back. TERM, not INT: a caller started with `&` from a
+# non-interactive shell (loadslot run, `tesht ... &`) has SIGINT ignored on entry,
+# and bash refuses to trap a signal ignored on entry, so an INT trap could never
+# be observed there; testFiles restores INT, TERM and HUP by the same path.
 test_testFiles_ignores_the_callers_jobs() {
   ## arrange
   local dir
@@ -1340,15 +1343,15 @@ test_testFiles_ignores_the_callers_jobs() {
   gotLines=$(
     sleep 30 &
     local callerJob=$!
-    trap 'echo mine' INT
+    trap 'echo mine' TERM
     local -i TestCountT=0 PassCountT=0 SkipCountT=0 start=$SECONDS rc=0
     tesht.testFiles '' 1 1 $dir/one_test.bash $dir/two_test.bash >/dev/null 2>&1 || rc=$?
-    echo "rc=$rc passed=$PassCountT secs=$(( SECONDS - start )) caller=$(tesht.liveWorkerCount $callerJob) trap=$(trap -p INT)"
+    echo "rc=$rc passed=$PassCountT secs=$(( SECONDS - start )) caller=$(tesht.liveWorkerCount $callerJob) trap=$(trap -p TERM)"
     kill $callerJob
   )
 
   ## assert
-  local want="rc=0 passed=2 secs=[0-9] caller=1 trap=trap -- 'echo mine' SIGINT"
+  local want="rc=0 passed=2 secs=[0-9] caller=1 trap=trap -- 'echo mine' SIGTERM"
   [[ $gotLines =~ ^$want$ ]] || { tesht.Log "want: $want"; tesht.Log "got:  $gotLines"; return 1; }
 }
 
