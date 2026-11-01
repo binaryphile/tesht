@@ -70,8 +70,8 @@ nothing in its key changed. Reference: [tesht.md](tesht.md) section "Result cach
   7. tesht removes the run directory and prints its result lines, the tally last.
 - **Extensions:**
   - 1a. tesht starts inside another tesht's run (a test runs tesht):
-    1. tesht uses the enclosing run's directory, creates none and reaps nothing; the run
-       that owns the directory reaps it. Use case ends.
+    1. tesht uses the enclosing run's directory, creates none and never reaps it; the
+       run that owns the directory reaps it. Use case ends.
   - 3a. The run uses `-p`:
     1. Each file worker gets its own subdirectory of the run directory.
     2. When a worker finishes its file, it runs steps 4-7 on its subdirectory before

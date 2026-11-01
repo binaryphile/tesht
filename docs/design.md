@@ -34,8 +34,9 @@ of `sun_path` even a few directories deeper.
 
 **Nested runs.** A tesht that finds `TESHT_RUN_ID` set and `TESHT_RUN_DIR` naming an
 existing directory, not a symlink, owned by the current user and of mode 0700, is
-nested: it uses that directory, creates none, changes no trap and reaps nothing. The
-tesht that owns the directory reaps it. A test that runs tesht therefore cannot get the
+nested: it uses that directory, creates none, changes no trap and never reaps it. The
+tesht that owns the directory reaps it. (Under `-p` a nested run's workers still make
+and reap subdirectories of their own, which hold only what their own files started.) A test that runs tesht therefore cannot get the
 outer run's servers killed early. Anything else is top-level and starts a run of its
 own, so `env -i tesht ...` inside a test starts and reaps a separate run.
 
@@ -45,9 +46,10 @@ The random suffix keeps two `-p` runs nested in one directory (a test that calls
 `tesht.testFiles` itself, say) from sharing a worker directory.
 
 **Sourcing callers.** A shell that sources tesht and calls `tesht.Main` is the creating
-process. Before returning, `tesht.Main` reaps, restores the caller's EXIT trap and puts
-`TESHT_RUN_DIR`, `TESHT_RUN_ID` and `TMUX_TMPDIR` back as they were, so a second call
-starts a fresh run.
+process. Before returning, `tesht.Main` reaps and puts `TESHT_RUN_DIR`, `TESHT_RUN_ID`
+and `TMUX_TMPDIR` back as they were, so a second call starts a fresh run. Its EXIT
+trap stays installed, ahead of the caller's own trap commands, and does nothing once
+the run is reaped; it is installed only once per shell.
 
 ## Exit reaper
 
@@ -59,7 +61,9 @@ starts a fresh run.
 - A top-level run also installs an EXIT trap that reaps if that has not happened yet. It
   runs only in the creating process (it compares `$BASHPID`), because test subshells see
   the trap through `tesht.Defer`'s `trap -p`. A sourcing caller's existing EXIT trap is
-  kept and runs after the reap, with the exit status unchanged.
+  kept and runs after the reap, with the exit status unchanged: the trap calls
+  `tesht.exitReap && :`, which hands a non-zero status on without tripping `set -e`
+  inside the trap.
 - INT, TERM and HUP exit through that trap. tesht sets no trap of its own for them: bash
   runs the EXIT trap when an untrapped fatal signal arrives, at once, even while a test
   is running in the foreground, and then exits with 128 plus the signal number. A trap
@@ -69,7 +73,7 @@ starts a fresh run.
   its counts, appending anything it prints to that file's buffered stderr. A worker that
   was killed before it could reap is covered by the top-level reap, which takes in every
   subdirectory.
-- A nested tesht never reaps.
+- A nested tesht never reaps the directory it was given.
 
 ### What it signals
 

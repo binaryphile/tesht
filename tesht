@@ -98,6 +98,11 @@ RunT=${YellowT}RUN$ResetT
 
 UnixMilliFuncT=tesht.UnixMilli
 
+# The run this process created, if any (tesht.startRun); mutable per run.
+RUN_DIR_T='' RUN_OWNER_T=''
+RUN_RESTORE_T=()
+declare -i RUN_REAPED_T=1
+
 # tesht.Main runs any test functions in the files given as arguments.
 # It outputs success or failure.
 #
@@ -112,6 +117,11 @@ tesht.Main() {
   local -i PassCountT=0 TestCountT=0 SkipCountT=0 failed=0   # -i enables arithmetic operations
   local -i startTime=$($UnixMilliFuncT)
 
+  # A top-level run owns a run directory and reaps it before the result lines,
+  # so the tally stays last; a nested run uses the enclosing run's (UC-3).
+  local -i ownsRun=0
+  tesht.isNestedRun || { tesht.startRun && ownsRun=1; }
+
   if (( fileJobs <= 1 || ${#filenames[@]} <= 1 )); then
     for filename in "${filenames[@]}"; do
       tesht.runFile $filename "$runRegexp_" $jobs || failed=1
@@ -119,6 +129,8 @@ tesht.Main() {
   else
     tesht.testFiles "$runRegexp_" $jobs $fileJobs "${filenames[@]}" || failed=1
   fi
+
+  (( ! ownsRun )) || tesht.endRun
 
   (( TestCountT > 0 || SkipCountT > 0 )) || failed=2
 
@@ -257,9 +269,13 @@ tesht.Log() {
 
 # tesht.MktempDir makes a temporary directory and sets the reference variable to the directory name.
 # It returns an error if it cannot make the directory.
+#
+# The directory goes inside the run directory, TESHT_RUN_DIR, when there is one.
 tesht.MktempDir() {
   local -n DIR=$1
-  DIR=$(mktemp -d /tmp/tesht.XXXXXX) || { echo 'could not create temporary directory'; return 1; }
+  local BASE=/tmp
+  [[ -z ${TESHT_RUN_DIR:-} || ! -d ${TESHT_RUN_DIR:-} ]] || BASE=$TESHT_RUN_DIR
+  DIR=$(mktemp -d $BASE/tesht.XXXXXX) || { echo 'could not create temporary directory'; return 1; }
 
   [[ $DIR == /*/* ]] || { echo 'temporary directory does not comply with naming requirements'; return 1; }
 
@@ -760,7 +776,12 @@ tesht.testFiles() {
       local -i TestCountT=0 PassCountT=0 SkipCountT=0 failed=0 rc=0 workerPid=$BASHPID
       # The test subshells below inherit this trap; only the worker itself reports.
       trap 'st=$?; [[ $BASHPID != '$workerPid' ]] || { (( rc != 0 || st == 0 )) || { rc=$st; failed=1; }; echo "$TestCountT $PassCountT $failed $SkipCountT $rc" >'$quotedDir/$idx.cnt.tmp' && mv -- '$quotedDir/$idx.cnt.tmp' '$quotedDir/$idx.cnt'; }' EXIT
+      # The worker's tests get a subdirectory of the run directory, which the
+      # worker reaps before it reports (UC-3 extension 3a).
+      local workerDir_=''
+      tesht.makeWorkerDir workerDir_ $idx
       tesht.runFile ${files[idx]} "$runRegexp_" $jobs >$parDir/$idx.out 2>$parDir/$idx.err && rc=$? || rc=$?
+      [[ -z $workerDir_ ]] || tesht.reapDir "$workerDir_" 2>>$parDir/$idx.err || true
       (( rc == 0 )) || failed=1
     ) </dev/null &
     workers+=( $! )
@@ -1004,6 +1025,243 @@ tesht.untrackedInputs() {
       sha256sum -- $path || return 1
     fi
   done
+}
+
+## the run directory and the exit reaper (docs/design.md, docs/use-cases.md UC-3)
+
+# tesht.isNestedRun reports whether this tesht runs inside another tesht's run:
+# TESHT_RUN_ID is set and TESHT_RUN_DIR names a directory, not a symlink, that
+# the user owns with mode 0700.
+tesht.isNestedRun() {
+  [[ -n ${TESHT_RUN_ID:-} && -n ${TESHT_RUN_DIR:-} ]] || return 1
+  [[ -d $TESHT_RUN_DIR && ! -L $TESHT_RUN_DIR && -O $TESHT_RUN_DIR ]] || return 1
+  local mode_
+  mode_=$(stat -c %a -- $TESHT_RUN_DIR 2>/dev/null) || return 1
+  [[ $mode_ == 700 ]]
+}
+
+# tesht.startRun creates this run's directory, /tmp/tesht.run.XXXXXX, and
+# exports it as TESHT_RUN_DIR and TMUX_TMPDIR with the marker
+# TESHT_RUN_ID=<boot_id>.<pid>.<starttime> naming this process, saving the three
+# variables' previous values for tesht.endRun. It installs an EXIT trap, kept for
+# the rest of the shell's life, that reaps the directory if the run ends before
+# tesht.endRun. It warns and returns 1 when it cannot make the directory.
+tesht.startRun() {
+  local dir_
+  dir_=$(mktemp -d /tmp/tesht.run.XXXXXX 2>/dev/null) || dir_=''
+  [[ $dir_ == /tmp/tesht.run.?* && -d $dir_ ]] || {
+    echo 'tesht: could not create a run directory; tmux servers that tests start will not be reaped' >&2
+    return 1
+  }
+
+  local name
+  RUN_RESTORE_T=()
+  for name in TESHT_RUN_DIR TESHT_RUN_ID TMUX_TMPDIR; do
+    if [[ -v $name ]]; then
+      RUN_RESTORE_T+=( "export $name=${!name@Q}" )  # @Q: one line, even for a value with a newline
+    else
+      RUN_RESTORE_T+=( "unset $name" )
+    fi
+  done
+
+  local bootId_='' state_='' start_=''
+  { read -r bootId_ </proc/sys/kernel/random/boot_id; } 2>/dev/null || bootId_=unknown
+  tesht.procStat $BASHPID state_ start_
+  RUN_DIR_T=$dir_
+  RUN_OWNER_T=$BASHPID
+  RUN_REAPED_T=0
+  export TESHT_RUN_DIR=$dir_ TMUX_TMPDIR=$dir_
+  export TESHT_RUN_ID=${bootId_//-/}.$BASHPID.${start_:-unknown}
+
+  # `&& :` keeps a non-zero exit status visible to the caller's chained trap
+  # commands without tripping set -e inside the trap.
+  [[ $(trap -p EXIT) == *tesht.exitReap* ]] || trap "tesht.exitReap && :$NL$(tesht.existingDeferlist)" EXIT
+}
+
+# tesht.endRun reaps the run directory, then puts TESHT_RUN_DIR, TESHT_RUN_ID and
+# TMUX_TMPDIR back as they were before tesht.startRun.
+tesht.endRun() {
+  RUN_REAPED_T=1
+  tesht.reapDir $RUN_DIR_T || true
+  RUN_OWNER_T=''
+  local restore
+  for restore in "${RUN_RESTORE_T[@]}"; do
+    eval $restore
+  done
+}
+
+# tesht.exitReap is the run's EXIT trap: in the process that created the run, it
+# reaps the run directory unless tesht.endRun already did. It returns the exit
+# status it was called with.
+tesht.exitReap() {
+  local status=$?
+  if [[ ${RUN_OWNER_T:-} == "$BASHPID" ]] && (( ! RUN_REAPED_T )); then
+    RUN_REAPED_T=1
+    tesht.reapDir $RUN_DIR_T || true
+  fi
+  return $status
+}
+
+# tesht.makeWorkerDir creates a subdirectory of the run directory for -p worker
+# `idx`, exports it as TESHT_RUN_DIR and TMUX_TMPDIR, and writes its path into the
+# nameref `WORKER_DIR`. Outside a run directory it does nothing.
+tesht.makeWorkerDir() {
+  local -n WORKER_DIR=$1
+  local IDX=$2 DIR_=''
+  [[ ${TESHT_RUN_DIR:-} == /tmp/tesht.run.?* && -d ${TESHT_RUN_DIR:-} ]] || return 0
+  DIR_=$(mktemp -d "$TESHT_RUN_DIR/w$IDX.XXXXXX" 2>/dev/null) || return 0
+  WORKER_DIR=$DIR_
+  export TESHT_RUN_DIR=$DIR_ TMUX_TMPDIR=$DIR_
+}
+
+# tesht.reapDir ends every tmux server listening on a unix socket inside `dir`,
+# names on stderr any other process holding such a socket without signalling
+# it, and removes `dir`. It acts only on a directory under /tmp/tesht.run.
+# Mechanism: docs/design.md section "What it signals".
+tesht.reapDir() {
+  local dir=$1
+  [[ $dir == /tmp/tesht.run.?* ]] || return 0
+
+  # Listening sockets (flags 00010000) by inode; a deleted socket file stays listed.
+  local -A sockPaths=()
+  local num='' ref='' proto='' flags='' type='' st='' inode='' path_=''
+  while IFS=' ' read -r num ref proto flags type st inode path_; do
+    [[ $flags != 00010000 || $path_ != "$dir"/* ]] || sockPaths[$inode]=$path_
+  done < <(grep -F -- " $dir/" /proc/net/unix 2>/dev/null)
+
+  (( ${#sockPaths[@]} == 0 )) || tesht.reapSockets $dir sockPaths
+  rm -rf -- $dir 2>/dev/null || true
+}
+
+# tesht.reapSockets finds the holders of the sockets in the map named `mapname`
+# (inode -> path, all inside `dir`) among this user's processes, ends the ones
+# named "tmux: server" -- TERM, then KILL after TESHT_REAP_GRACE seconds (default
+# 2) to one that still holds the socket, checking the process's start time just
+# before each signal -- and prints one "tesht: left running:" line on stderr for
+# each socket no tmux server holds.
+tesht.reapSockets() {
+  local dir=$1
+  local -n SOCKS=$2
+
+  local -a entries=() fdDirs=()
+  local pid
+  mapfile -t entries < <(ls /proc 2>/dev/null)
+  for pid in ${entries[@]+"${entries[@]}"}; do
+    [[ ! $pid =~ ^[0-9]+$ || ! -O /proc/$pid ]] || fdDirs+=( /proc/$pid/fd )
+  done
+  (( ${#fdDirs[@]} > 0 )) || return 0
+
+  # inode -> its holders' pids, one per line
+  local -A holderLists=()
+  local fdDir='' link='' inode
+  while IFS=' ' read -r fdDir link; do
+    inode=${link#socket:\[}
+    inode=${inode%\]}
+    pid=${fdDir#/proc/}
+    pid=${pid%/fd}
+    [[ -z ${SOCKS[$inode]:-} || $NL${holderLists[$inode]:-} == *"$NL$pid$NL"* ]] || holderLists[$inode]+=$pid$NL
+  done < <(find "${fdDirs[@]}" -maxdepth 1 -lname 'socket:\[*\]' -printf '%h %l\n' 2>/dev/null)
+
+  # targets: "pid start inode" of each tmux server holding a socket
+  local -a targets=()
+  local -A served=()
+  local comm_ state_ start_
+  for inode in "${!SOCKS[@]}"; do
+    for pid in ${holderLists[$inode]:-}; do
+      comm_=''
+      { read -r comm_ </proc/$pid/comm; } 2>/dev/null || continue
+      [[ $comm_ == 'tmux: server' ]] || continue
+      tesht.procStat $pid state_ start_
+      [[ -n $start_ ]] || continue
+      targets+=( "$pid $start_ $inode" )
+      served[$inode]=1
+    done
+  done
+  (( ${#targets[@]} == 0 )) || tesht.endServers "${targets[@]}"
+
+  local -a lines=()
+  local heldBy_ rel
+  for inode in "${!SOCKS[@]}"; do
+    [[ -z ${served[$inode]:-} ]] || continue
+    heldBy_=''
+    for pid in ${holderLists[$inode]:-}; do
+      comm_='?'
+      { read -r comm_ </proc/$pid/comm; } 2>/dev/null || true
+      heldBy_+="${heldBy_:+, }$pid(${comm_//[[:cntrl:]]/?})"
+    done
+    rel=${SOCKS[$inode]#"$dir"/}
+    if [[ -n $heldBy_ ]]; then
+      lines+=( "tesht: left running: ${rel//[[:cntrl:]]/?} held by $heldBy_" )
+    else
+      lines+=( "tesht: left running: ${rel//[[:cntrl:]]/?} holder unknown" )
+    fi
+  done
+  (( ${#lines[@]} == 0 )) || printf '%s\n' "${lines[@]}" | sort >&2
+}
+
+# tesht.endServers sends TERM to each target ("pid start inode"), waits up to
+# TESHT_REAP_GRACE seconds (default 2) for all of them to exit, then sends KILL to
+# each that still holds its socket inode. Before every signal it re-reads the
+# target's start time and skips a pid that now names another process.
+tesht.endServers() {
+  local -a targets=( "$@" )
+  local target pid='' start='' inode=''
+
+  for target in "${targets[@]}"; do
+    IFS=' ' read -r pid start inode <<<$target
+    if tesht.isSameProcess $pid $start; then kill -TERM $pid 2>/dev/null || true; fi
+  done
+
+  local grace=${TESHT_REAP_GRACE:-2} frac=0
+  [[ $grace =~ ^[0-9]{1,4}(\.[0-9]+)?$ ]] || grace=2
+  [[ $grace != *.* ]] || frac=${grace#*.}
+  local -i tries try alive
+  tries=$(( 10#${grace%%.*} * 10 + 10#${frac:0:1} ))
+  for (( try = 0; try < tries; try++ )); do
+    alive=0
+    for target in "${targets[@]}"; do
+      IFS=' ' read -r pid start inode <<<$target
+      if tesht.isSameProcess $pid $start; then alive=1; fi
+    done
+    (( alive )) || return 0
+    sleep 0.1
+  done
+
+  for target in "${targets[@]}"; do
+    IFS=' ' read -r pid start inode <<<$target
+    tesht.isSameProcess $pid $start && tesht.holdsInode $pid $inode || continue
+    if tesht.isSameProcess $pid $start; then kill -KILL $pid 2>/dev/null || true; fi
+  done
+}
+
+# tesht.holdsInode reports whether process `pid` holds the socket with `inode`.
+tesht.holdsInode() {
+  local found_
+  found_=$(find /proc/$1/fd -maxdepth 1 -lname "socket:\\[$2\\]" -print -quit 2>/dev/null)
+  [[ -n $found_ ]]
+}
+
+# tesht.isSameProcess reports whether `pid` is a live, not zombie, process whose
+# start time is still `start`, so the pid has not been reused.
+tesht.isSameProcess() {
+  local state_='' start_=''
+  tesht.procStat $1 state_ start_
+  [[ -n $start_ && $start_ == "$2" && $state_ != Z ]]
+}
+
+# tesht.procStat writes the state letter and start time of process `pid` into
+# the namerefs `STATE` and `START`, or empty strings when there is no such
+# process. The start time is field 22 of /proc/<pid>/stat, counted from the
+# fields after the last ")", so a command name with spaces cannot shift it.
+tesht.procStat() {
+  local -n STATE=$2 START=$3
+  local STAT=''
+  local -a FIELDS=()
+  STATE='' START=''
+  { read -r STAT </proc/$1/stat; } 2>/dev/null || return 0
+  STAT=${STAT##*) }
+  IFS=' ' read -ra FIELDS <<<$STAT
+  STATE=${FIELDS[0]:-} START=${FIELDS[19]:-}
 }
 
 # tesht.UnixMilli returns the current time in Unix time as milliseconds.
