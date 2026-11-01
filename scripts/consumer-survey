@@ -1,0 +1,587 @@
+#!/usr/bin/env bash
+# consumer-survey runs every consumer suite under a tesht and compares two passes.
+# See docs/design.md section "Consumer survey" (docs/use-cases.md UC-4).
+
+Prog=$(basename "$0")
+
+read -rd '' UsageLines <<END
+Usage:
+  $Prog [--tesht PATH] [--root DIR]... [--timeout SECS] [--baseline FILE] --out NAME
+  $Prog --canary [--tesht PATH]
+
+Runs each consumer suite -- a main checkout under ~/projects, ~/icarus,
+~/dotfiles or ~/digi whose HEAD holds a *_test.bash calling tesht. -- as
+TESHT -p 2 FILES at its HEAD in a detached temporary worktree, one repository
+per loadslot admission, and records test names, verdicts and timings, never
+test output, in \${XDG_STATE_HOME:-~/.local/state}/tandem/survey/NAME (dir
+0700, file 0600). A suite runs without loadslot's slot fd, so a process it
+leaves running cannot hold the slot after its admission.
+
+  --tesht PATH     the tesht to run (default: the tesht beside this script); it
+                   must be committed, since the record names it by its head
+  --root DIR       survey main checkouts under DIR instead (repeatable)
+  --timeout SECS   time limit per suite (default 3600)
+  --out NAME       record file name (a plain name, no slash)
+  --baseline FILE  compare with an earlier pass (a path, or a NAME in the
+                   state dir): repos whose HEAD moved are re-run with the
+                   baseline tesht, each difference is re-run once under each
+                   tesht, and only differences that reproduce under this tesht
+                   and not the baseline count
+  --canary         check the comparison on planted fixtures, in a scratch
+                   state dir; prints new_reds=1, verdict_changes=1 and flaky=1
+                   when it works
+
+Prints the summary lines (slot_hours=, and with --baseline new_reds=,
+verdict_changes=, fixed=, flaky=, cpu_regressions=), then record= and sha256=.
+Test names stay in the record. Exit 0 when the pass completed.
+END
+
+# main parses arguments and runs a pass, the canary, or (internally) one suite.
+main() {
+  [[ ${1:-} != --suite ]] || { shift; cmdSuite "$@"; return; }
+
+  local tesht_='' out_='' baseline_=''
+  local -i canary=0
+  while (( $# > 0 )); do
+    case $1 in
+      -h|--help  ) echo "$UsageLines"; return 0;;
+      --tesht    ) (( $# >= 2 )) || fatal '--tesht needs PATH' 2; tesht_=$2; shift 2;;
+      --root     ) (( $# >= 2 )) || fatal '--root needs DIR' 2; RootsList+=$2$NL; shift 2;;
+      --timeout  ) [[ ${2:-} =~ ^[1-9][0-9]{0,5}$ ]] || fatal '--timeout needs whole seconds' 2; TimeoutSecs=$2; shift 2;;
+      --out      ) (( $# >= 2 )) || fatal '--out needs NAME' 2; out_=$2; shift 2;;
+      --baseline ) (( $# >= 2 )) || fatal '--baseline needs FILE' 2; baseline_=$2; shift 2;;
+      --canary   ) canary=1; shift;;
+      *          ) fatal "unknown argument '$1'" 2;;
+    esac
+  done
+  local tesht=${tesht_:-$DefaultTesht}
+
+  if (( canary )); then
+    cmdCanary $tesht
+    return
+  fi
+  [[ $out_ =~ ^[A-Za-z0-9._-]+$ && $out_ != .* ]] || fatal '--out needs a plain file name' 2
+  local out=$out_
+  [[ -n $RootsList ]] || RootsList=$HOME/projects$NL$HOME/icarus$NL$HOME/dotfiles$NL$HOME/digi$NL
+  StateDir=${XDG_STATE_HOME:-$HOME/.local/state}/tandem/survey
+  ( surveyPass $tesht $out "$baseline_" )
+}
+
+## the canary
+
+# cmdCanary runs a baseline pass with `tesht` and a comparison pass with a
+# stand-in that sets SURVEY_CANARY_NEW=1, over the fixture repos, in scratch
+# directories, admitting suites directly instead of through loadslot. It prints
+# the comparison's output.
+cmdCanary() {
+  local tesht=$1
+  local scratch
+  safeRun scratch mktemp -d /tmp/consumer-survey-canary.XXXXXX
+  trap "rm -rf -- $scratch" EXIT
+
+  local name
+  for name in a b; do
+    mkdir -p $scratch/root/repo-$name
+    cp $Here/testdata/consumer-survey/repo-$name/${name}_test.bash.in $scratch/root/repo-$name/${name}_test.bash
+    git -C $scratch/root/repo-$name init -q --template=
+    git -C $scratch/root/repo-$name add -A
+    git -C $scratch/root/repo-$name -c user.name=canary -c user.email=canary@localhost -c commit.gpgsign=false commit -qm canary
+  done
+
+  local realTesht
+  safeRun realTesht realpath -e -- $tesht
+  local wrapper=$scratch/new/tesht
+  mkdir $scratch/new
+  printf '#!/usr/bin/env bash\nexport SURVEY_CANARY_NEW=1\nexec %q "$@"\n' $realTesht >$wrapper
+  chmod +x $wrapper
+
+  mkdir $scratch/canary
+  export SURVEY_CANARY_DIR=$scratch/canary
+  RootsList=$scratch/root$NL
+  StateDir=$scratch/state
+  AllowUnversioned=1
+  loadslot=canaryAdmit
+
+  ( surveyPass $realTesht base.tsv '' ) >/dev/null
+  ( surveyPass $wrapper canary.tsv base.tsv )
+}
+
+# canaryAdmit stands in for `loadslot run --wait 0 -- CMD...`: it runs CMD.
+canaryAdmit() {
+  shift 4
+  "$@"
+}
+
+## a pass
+
+# surveyPass runs every discovered suite with `tesht`, writes the record `out` in
+# StateDir, compares with `baseline_` when given, and prints the summary.
+surveyPass() {
+  local tesht=$1 out=$2 baseline_=$3
+  resolveTesht $tesht
+
+  [[ -d $StateDir ]] || { mkdir -p -- ${StateDir%/*} && mkdir -m 700 -- $StateDir; }
+  chmod 700 $StateDir
+  safeRun Work mktemp -d /tmp/consumer-survey.XXXXXX
+  trap cleanup EXIT
+  [[ -z $baseline_ ]] || loadBaseline "$baseline_"
+
+  {
+    echo "head=$PassHead"
+    echo "tesht=$PassTesht"
+    echo "tesht_sha256=$PassSum"
+    echo "started=$(date -u +%FT%TZ)"
+  } >$Work/record
+
+  local repoList
+  repoList=$(discoverRepos)
+  local repo
+  local -i n=0 total=0
+  [[ -z $repoList ]] || total=$(grep -c . <<<"$repoList")
+  for repo in $repoList; do
+    n+=1
+    echo "$Prog: $n/$total $repo" >&2
+    surveyRepo $repo $n
+  done
+
+  local slotHours summaryLines
+  safeRun slotHours awk -v ms=$SLOT_MS 'BEGIN { printf "%.3f", ms / 3600000 }'
+  summaryLines=slot_hours=$slotHours
+  if [[ -n $baseline_ ]]; then
+    summaryLines=$(printf '%s\n' new_reds=$NEW_REDS verdict_changes=$VERDICT_CHANGES fixed=$FIXED flaky=$FLAKY cpu_regressions=$CPU_REGRESSIONS)$NL$summaryLines
+  fi
+  echo "$summaryLines" >>$Work/record
+
+  local record=$StateDir/$out
+  cp $Work/record $record.tmp.$$
+  chmod 600 $record.tmp.$$
+  mv -f $record.tmp.$$ $record
+  local sum
+  safeRun sum sha256Of $record
+  echo "$summaryLines"
+  echo "record=$record"
+  echo "sha256=$sum"
+}
+
+# resolveTesht sets PassTesht, PassHead and PassSum for `tesht`; it fatals when
+# the file is not committed, unless AllowUnversioned is set (head "unversioned").
+resolveTesht() {
+  safeRun PassTesht realpath -e -- $1
+  [[ -f $PassTesht && -x $PassTesht ]] || fatal "not an executable tesht: $PassTesht" 1
+  safeRun PassSum sha256Of $PassTesht
+
+  local dir=${PassTesht%/*} file=${PassTesht##*/}
+  PassHead=unversioned
+  if git -C $dir ls-files --error-unmatch -- $file >/dev/null 2>&1 && git -C $dir diff --quiet HEAD -- $file 2>/dev/null; then
+    safeRun PassHead git -C $dir rev-parse HEAD
+  fi
+  [[ $PassHead != unversioned ]] || (( AllowUnversioned )) ||
+    fatal "tesht $PassTesht is uncommitted or outside a git repo; the record names a tesht by its head, so survey a committed one" 1
+}
+
+# discoverRepos prints each main checkout under the roots whose HEAD holds a
+# *_test.bash calling tesht, one per line, sorted.
+discoverRepos() {
+  local root gitDir='' repo fileList
+  for root in $RootsList; do
+    [[ -d $root ]] || continue
+    while IFS='' read -r gitDir; do
+      repo=${gitDir%/.git}
+      git -C $repo rev-parse -q --verify HEAD >/dev/null 2>&1 || continue
+      fileList=$(testFilesAt $repo HEAD)
+      [[ -z "$fileList" ]] || echo $repo
+    done < <(find $root -maxdepth 3 -name .git -type d -prune -print 2>/dev/null)
+  done | sort -u
+}
+
+# testFilesAt prints the *_test.bash files at `rev` of `repo` that contain
+# "tesht.", one path per line relative to the repo root, or nothing.
+testFilesAt() {
+  local repo=$1 rev=$2
+  local hitList line
+  local -i rc
+  hitList=$(git -C $repo grep -l -F 'tesht.' $rev -- '*_test.bash') && rc=$? || rc=$?
+  (( rc < 2 )) || fatal "git grep failed in $repo" $rc
+  for line in $hitList; do
+    echo ${line#"$rev:"}
+  done
+}
+
+# surveyRepo runs `repo`'s suite at its HEAD in a temporary worktree, records it,
+# and compares it with the baseline when one is loaded. `n` numbers its work dir.
+surveyRepo() {
+  local repo=$1 n=$2
+  local head
+  safeRun head git -C $repo rev-parse HEAD
+  local dir=$Work/r$n
+  mkdir $dir
+  testFilesAt $repo $head >$dir/files
+
+  CURRENT_WT=$dir/wt
+  CURRENT_REPO=$repo
+  git -C $repo -c core.hooksPath=/dev/null worktree add -q --detach $dir/wt $head 2>$dir/worktree.err ||
+    fatal "could not make a worktree of $repo: $(<$dir/worktree.err)" 1
+
+  admit $dir/wt $PassTesht $dir/new ''
+  verdictsOf $dir/new/stdout >$dir/new/verdicts
+  recordRepo $repo $head $dir/new
+  [[ -z $BaseHead ]] || compareRepo $repo $head $dir
+
+  git -C $repo worktree remove --force $dir/wt
+  CURRENT_WT=''
+}
+
+# admit runs one suite in worktree `wt` with `tesht` (limited to the `run_`
+# regexp when given) as one loadslot admission, leaving stdout, stderr and a
+# result line (rc wall_ms cpu_seconds leftover_servers) in `out`, and adds the
+# admission's wall time to SLOT_MS.
+admit() {
+  local wt=$1 tesht=$2 out=$3 run_=$4
+  mkdir -p $out
+  $loadslot run --wait 0 -- $Self --suite $wt $tesht $out $TimeoutSecs "$run_" </dev/null >$out/admission.log 2>&1 || true
+  [[ -s $out/result ]] || fatal "the admission for $wt left no result: $(tail -n 5 $out/admission.log)" 1
+  local -i rc=0 wallMs=0
+  local cpu='' leftover=''
+  IFS=' ' read -r rc wallMs cpu leftover <$out/result
+  SLOT_MS+=wallMs
+}
+
+# recordRepo appends the repo line and test lines for the run in `out`.
+recordRepo() {
+  local repo=$1 head=$2 out=$3
+  local -i rc=0 wallMs=0 pass skip fail
+  local cpu='' leftover='' wall
+  IFS=' ' read -r rc wallMs cpu leftover <$out/result
+  pass=$(grep -c $'\tPASS$' $out/verdicts || true)
+  skip=$(grep -c $'\tSKIP$' $out/verdicts || true)
+  fail=$(grep -cE $'\t(FAIL|FATAL)$' $out/verdicts || true)
+  safeRun wall awk -v ms=$wallMs 'BEGIN { printf "%.1f", ms / 1000 }'
+  printf 'repo\t%s\t%s\tpass=%d\tskip=%d\tfail=%d\trc=%d\twall=%s\tcpu=%s\tleftover=%s\n' \
+    $repo $head $pass $skip $fail $rc $wall $cpu $leftover >>$Work/record
+  local name='' verdict=''
+  while IFS=$'\t' read -r name verdict; do
+    printf 'test\t%s\t%s\t%s\n' $repo $name $verdict
+  done <$out/verdicts >>$Work/record
+}
+
+# verdictsOf prints "name<TAB>verdict" for each result line in tesht output
+# `file`, colors and progress lines stripped. A name seen again in the same run
+# gets a #2, #3 suffix in order. (C)
+verdictsOf() {
+  sed 's/\x1b\[[0-9;]*m//g' $1 | tr '\r' '\n' | awk -F '\t' '
+    /^--- (PASS|FAIL|FATAL|SKIP)\t/ {
+      verdict = substr($1, 5); name = $3
+      if (verdict == "SKIP") sub(/: .*/, "", name)
+      if (++seen[name] > 1) name = name "#" seen[name]
+      print name "\t" verdict
+    }'
+}
+
+## comparison
+
+# loadBaseline reads the baseline record `file` (a path, or a name in StateDir)
+# into BaseHead, BaseTesht, BaseSum, BaseRepoHead, BaseRepoRc, BaseRepoCpu and
+# BaseVerdict (keyed by repo TAB name).
+loadBaseline() {
+  local file=$1
+  [[ $file == */* ]] || file=$StateDir/$file
+  [[ -r $file ]] || fatal "cannot read baseline $file" 1
+
+  local kind='' a='' b='' c='' d='' e='' f='' g='' h='' i=''
+  while IFS=$'\t' read -r kind a b c d e f g h i; do
+    case $kind in
+      head=*         ) BaseHead=${kind#head=};;
+      tesht=*        ) BaseTesht=${kind#tesht=};;
+      tesht_sha256=* ) BaseSum=${kind#tesht_sha256=};;
+      repo           ) BaseRepoHead[$a]=$b; BaseRepoRc[$a]=${f#rc=}; BaseRepoCpu[$a]=${h#cpu=};;
+      test           ) BaseVerdict[$a$Tab$b]=$c;;
+    esac
+  done <$file
+  [[ -n $BaseHead && -n $BaseTesht && -n $BaseSum ]] || fatal "baseline $file has no head, tesht or tesht_sha256 line" 1
+}
+
+# baselineTesht prints the baseline's tesht: the file it names when its sha256
+# still matches, else its blob at the baseline head, written once into Work.
+baselineTesht() {
+  local sum_=''
+  [[ ! -f $BaseTesht ]] || sum_=$(sha256Of $BaseTesht)
+  if [[ "$sum_" == "$BaseSum" ]]; then
+    echo $BaseTesht
+    return
+  fi
+  local copy=$Work/baseline-tesht
+  if [[ ! -x $copy ]]; then
+    [[ $BaseHead != unversioned ]] || fatal "baseline tesht $BaseTesht changed and has no head to restore it from" 1
+    local dir=${BaseTesht%/*} prefix_
+    prefix_=$(git -C $dir rev-parse --show-prefix) || fatal "baseline tesht dir $dir is not in a git repo" 1
+    git -C $dir show "$BaseHead:$prefix_${BaseTesht##*/}" >$copy || fatal "cannot restore the baseline tesht from $BaseHead" 1
+    chmod +x $copy
+  fi
+  echo $copy
+}
+
+# compareRepo compares `repo`'s new run in `dir` with the baseline at the same
+# commit `head`, re-running the baseline tesht there first if the repo moved, and
+# applies the confirm rule to each difference.
+compareRepo() {
+  local repo=$1 head=$2 dir=$3
+  local baseTesht
+  safeRun baseTesht baselineTesht
+
+  local -A base=() new=()
+  local name='' verdict='' key
+  local -i baseRc=0 newRc=0 rnRc=0 rbRc=0 wallMs=0
+  local baseCpu='' newCpu='' leftover='' ignored=''
+  if [[ ${BaseRepoHead[$repo]:-} == "$head" ]]; then
+    for key in "${!BaseVerdict[@]}"; do
+      [[ $key != "$repo$Tab"* ]] || base[${key#"$repo$Tab"}]=${BaseVerdict[$key]}
+    done
+    baseRc=${BaseRepoRc[$repo]}
+    baseCpu=${BaseRepoCpu[$repo]}
+  else
+    admit $dir/wt $baseTesht $dir/base ''
+    verdictsOf $dir/base/stdout >$dir/base/verdicts
+    while IFS=$'\t' read -r name verdict; do base[$name]=$verdict; done <$dir/base/verdicts
+    IFS=' ' read -r baseRc wallMs baseCpu leftover <$dir/base/result
+  fi
+  while IFS=$'\t' read -r name verdict; do new[$name]=$verdict; done <$dir/new/verdicts
+  IFS=' ' read -r newRc wallMs newCpu leftover <$dir/new/result
+
+  ! awk -v n=$newCpu -v b=$baseCpu 'BEGIN { exit !(n > b * 1.25 + 10) }' || CPU_REGRESSIONS+=1
+
+  # candidates: name -> red or change; a FAIL-to-PASS name is only counted as fixed
+  local -A cand=()
+  local class=none
+  for name in "${!base[@]}" "${!new[@]}"; do
+    [[ -z ${cand[$name]:-} ]] || continue
+    classify class ${base[$name]:-MISSING} ${new[$name]:-MISSING}
+    case $class in
+      red|change ) cand[$name]=$class;;
+      fixed      ) FIXED+=1; cand[$name]=fixed;;
+    esac
+  done
+  local -a candNames=()
+  for name in "${!cand[@]}"; do
+    [[ ${cand[$name]} == fixed ]] || candNames+=( $name )
+  done
+
+  local regex_=''
+  if (( ${#candNames[@]} == 0 )); then
+    (( baseRc == 0 && newRc != 0 )) || return 0
+    candNames=( '(suite)' )
+    cand['(suite)']=red
+  else
+    safeRun regex_ runRegexFor "${candNames[@]}"
+  fi
+
+  admit $dir/wt $PassTesht $dir/rerun-new "$regex_"
+  admit $dir/wt $baseTesht $dir/rerun-base "$regex_"
+  local -A rerunNew=() rerunBase=()
+  verdictsOf $dir/rerun-new/stdout >$dir/rerun-new/verdicts
+  verdictsOf $dir/rerun-base/stdout >$dir/rerun-base/verdicts
+  while IFS=$'\t' read -r name verdict; do rerunNew[$name]=$verdict; done <$dir/rerun-new/verdicts
+  while IFS=$'\t' read -r name verdict; do rerunBase[$name]=$verdict; done <$dir/rerun-base/verdicts
+  IFS=' ' read -r rnRc wallMs ignored leftover <$dir/rerun-new/result
+  IFS=' ' read -r rbRc wallMs ignored leftover <$dir/rerun-base/result
+
+  local b n rn rb outcome=flaky
+  for name in "${candNames[@]}"; do
+    if [[ $name == '(suite)' ]]; then
+      b=rc=$baseRc n=rc=$newRc rn=rc=$rnRc rb=rc=$rbRc
+      outcome=flaky
+      (( rnRc == 0 || rbRc != 0 )) || outcome=counted
+    else
+      b=${base[$name]:-MISSING} n=${new[$name]:-MISSING}
+      rn=${rerunNew[$name]:-MISSING} rb=${rerunBase[$name]:-MISSING}
+      confirm outcome ${cand[$name]} $b $n $rn $rb
+    fi
+    case ${cand[$name]}:$outcome in
+      red:counted    ) NEW_REDS+=1;;
+      change:counted ) VERDICT_CHANGES+=1;;
+      *:flaky        ) FLAKY+=1;;
+    esac
+    printf 'candidate\t%s\t%s\t%s\t%s->%s\trerun=%s->%s\t%s\n' $repo $name ${cand[$name]} $b $n $rb $rn $outcome >>$Work/record
+  done
+}
+
+# classify writes into the nameref `CLASS` how a test's verdict moved from `b` to
+# `n`: none, red (now FAIL or FATAL, before not), fixed (FAIL or FATAL to PASS)
+# or change. (C)
+classify() {
+  local -n CLASS=$1
+  local b=$2 n=$3
+  if [[ $b == "$n" ]]; then
+    CLASS=none
+  elif isRed $n && ! isRed $b; then
+    CLASS=red
+  elif isRed $b && [[ $n == PASS ]]; then
+    CLASS=fixed
+  else
+    CLASS=change
+  fi
+}
+
+# confirm writes into the nameref `OUTCOME` counted when a candidate of `class`
+# reproduces on re-run under the new tesht and not under the baseline, else
+# flaky. `b` and `n` are the first-pass verdicts, `rn` and `rb` the re-run ones. (C)
+confirm() {
+  local -n OUTCOME=$1
+  local class=$2 b=$3 n=$4 rn=$5 rb=$6
+  OUTCOME=flaky
+  if [[ $class == red ]]; then
+    if isRed $rn && ! isRed $rb; then OUTCOME=counted; fi
+  else
+    if [[ $rn == "$n" && $rb == "$b" ]]; then OUTCOME=counted; fi
+  fi
+}
+
+# isRed reports whether `verdict` is FAIL or FATAL. (C)
+isRed() {
+  [[ $1 == FAIL || $1 == FATAL ]]
+}
+
+# runRegexFor prints a --run regexp matching exactly the test functions behind
+# the given test names (subtest and repeat suffixes dropped, dots escaped). (C)
+runRegexFor() {
+  local name fn alt_=''
+  local -A seen=()
+  for name in "$@"; do
+    fn=${name%%/*}
+    fn=${fn%%#*}
+    [[ -z ${seen[$fn]:-} ]] || continue
+    seen[$fn]=1
+    alt_+=${alt_:+|}${fn//./\\.}
+  done
+  echo "^($alt_)\$"
+}
+
+## one suite, inside an admission
+
+# cmdSuite runs one suite: in worktree `wt`, `tesht` -p 2 on the files listed in
+# `out`/../files (limited to `run_` when given), with stdin from /dev/null, a
+# time limit of `limit` seconds, and without loadslot's slot fd or LOADSLOT_HELD.
+# It writes stdout, stderr and the result line "rc wall_ms cpu_seconds
+# leftover_servers" into `out`.
+cmdSuite() {
+  local wt=$1 tesht=$2 out=$3 limit=$4 run_=${5:-}
+  local -a files runArgs=()
+  mapfile -t files <$out/../files
+  [[ -z $run_ ]] || runArgs=( --run "$run_" )
+
+  local beforeList
+  beforeList=$(serverPids)
+  local -i rc startUs endUs
+  startUs=${EPOCHREALTIME/[.,]/}
+  if [[ ${LOADSLOT_HELD:-} =~ ^([0-9]+): ]]; then
+    local slotFd=${BASH_REMATCH[1]}
+    (cd $wt && exec env -u LOADSLOT_HELD timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr {slotFd}>&- && rc=$? || rc=$?
+  else
+    (cd $wt && exec timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr && rc=$? || rc=$?
+  fi
+  endUs=${EPOCHREALTIME/[.,]/}
+
+  local timesLines cpu
+  timesLines=$(times)
+  safeRun cpu childCpuSeconds "$timesLines"
+
+  local afterList pid
+  local -i leftover=0
+  afterList=$(serverPids)
+  for pid in $afterList; do
+    [[ $NL$beforeList$NL == *"$NL$pid$NL"* ]] || leftover+=1
+  done
+
+  echo "$rc $(( (endUs - startUs) / 1000 )) $cpu $leftover" >$out/result
+}
+
+# childCpuSeconds prints the children's user plus system seconds from the output
+# of the `times` builtin, `timesLines`, to one decimal. (C)
+childCpuSeconds() {
+  tail -n 1 <<<"$1" | awk '{ n = 0; for (i = 1; i <= NF; i++) { split($i, p, "m"); sub(/s$/, "", p[2]); n += p[1] * 60 + p[2] }; printf "%.1f", n }'
+}
+
+# serverPids prints the pids of this user's tmux servers, one per line.
+serverPids() {
+  # shellcheck disable=SC2251 # deliberate: return 0 below; no server is an empty list
+  ! pgrep -x -u $UID 'tmux: server'
+  return 0
+}
+
+## helpers
+
+# cleanup removes a worktree left by an interrupted pass and the work dir.
+cleanup() {
+  local status=$?
+  [[ -z $CURRENT_WT ]] || git -C $CURRENT_REPO worktree remove --force $CURRENT_WT 2>/dev/null || true
+  [[ $Work != /tmp/consumer-survey.* ]] || rm -rf -- $Work
+  exit $status
+}
+
+# sha256Of prints the sha256 of `file`.
+sha256Of() {
+  local sum_='' rest_=''
+  IFS=' ' read -r sum_ rest_ < <(sha256sum <$1)
+  echo "$sum_"
+}
+
+# fatal writes `msg` to stderr and exits with `rc` (default $?, never 0).
+fatal() {
+  local msg=$1 rc=${2:-$?}
+  echo "${Prog:-${0##*/}}: fatal: $msg" >&2
+  [[ $rc =~ ^[0-9]+$ ]] && (( 10#$rc % 256 )) || rc=1
+  exit $rc
+}
+
+# safe asserts `VALUE` is non-empty and IFS-clean, then writes it into `DEST`.
+safe() {
+  (( $# == 2 )) || { echo "safe: expected 2 args, got $#" >&2; exit 1; }
+  local -n DST=$1
+  [[ $1 == DST ]]       && { echo "safe: destination name 'DST' collides with safe's own nameref" >&2; exit 1; }
+  [[ $2 == *[$IFS]* ]]  && { echo "safe: $1 contains IFS characters" >&2; exit 1; }
+  [[ -z $2 ]]           && { echo "safe: $1 is empty" >&2; exit 1; }
+  DST=$2
+}
+
+# safeRun runs CMD; DEST gets its output if CMD returns 0 and the output is
+# non-empty and IFS-clean.
+safeRun() {
+  (( $# >= 2 )) || { echo "safeRun: expected DEST and a command, got $# args" >&2; exit 1; }
+  [[ $1 == safeRunOutLines ]] && { echo "safeRun: destination name 'safeRunOutLines' is reserved by safeRun" >&2; exit 1; }
+  local safeRunOutLines
+  safeRunOutLines=$("${@:2}") || { echo "safeRun: $1: command failed (rc=$?)" >&2; exit 1; }
+  safe "$1" "$safeRunOutLines"
+}
+
+## globals
+
+NL=$'\n'
+Tab=$'\t'
+# shellcheck disable=SC2128 # BASH_SOURCE always has at least one element
+Self=$(realpath -- $BASH_SOURCE)
+Here=${Self%/*}
+DefaultTesht=$Here/../tesht
+loadslot=${loadslot:-loadslot}
+
+RootsList=''
+TimeoutSecs=3600
+StateDir=''
+AllowUnversioned=0
+PassTesht='' PassHead='' PassSum=''
+BaseHead='' BaseTesht='' BaseSum=''
+declare -A BaseRepoHead=() BaseRepoRc=() BaseRepoCpu=() BaseVerdict=()
+Work=/nonexistent
+
+# mutable, one pass at a time
+CURRENT_WT='' CURRENT_REPO=''
+declare -i SLOT_MS=0 NEW_REDS=0 VERDICT_CHANGES=0 FIXED=0 FLAKY=0 CPU_REGRESSIONS=0
+
+umask 077
+
+IFS=$'\n'
+set -o noglob
+set -uo pipefail
+
+return 2>/dev/null
+
+set -e
+main "$@"
