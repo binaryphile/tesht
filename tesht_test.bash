@@ -2296,17 +2296,19 @@ time.sleep(60)
 # argument when set), waits for its pid in $Out/d.pid, and a test that fails.
 daemonFixture() {
   local file=$1 sock=$2
-  cat >$file <<END
-test_daemon() {
-  setsid python3 -c "\$DaemonPy" \$TESHT_RUN_DIR/$sock \$Out/d.pid \${DaemonName:-} </dev/null >/dev/null 2>&1 &
-  local -i try
-  for (( try = 0; try < 100; try++ )); do
-    [[ -s \$Out/d.pid ]] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-test_fails() { return 1; }
+  # Indented here and stripped on the way out: a test_ name at column 0 would be
+  # discovered as a test of this file.
+  sed 's/^  //' >$file <<END
+  test_daemon() {
+    setsid python3 -c "\$DaemonPy" \$TESHT_RUN_DIR/$sock \$Out/d.pid \${DaemonName:-} </dev/null >/dev/null 2>&1 &
+    local -i try
+    for (( try = 0; try < 100; try++ )); do
+      [[ -s \$Out/d.pid ]] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
+  test_fails() { return 1; }
 END
 }
 
