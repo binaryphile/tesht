@@ -1964,3 +1964,498 @@ test_MainSkipParallel() {
   tesht.AssertGot "$serialLines" $'PASS\t\tNms\t(1 skipped)\n2/2'
   tesht.AssertGot "$parallelLines" "$serialLines"
 }
+
+## the exit reaper (docs/use-cases.md UC-3)
+
+# TopLevelT runs a command outside this run, so a tesht it starts is top-level
+# (owns and reaps a run of its own) and a bare tmux in it ignores the caller's
+# tmux session.
+TopLevelT=( env -u TESHT_RUN_ID -u TESHT_RUN_DIR -u TMUX_TMPDIR -u TMUX )
+
+# needTmux skips the current test when tmux is not installed.
+needTmux() {
+  command -v tmux >/dev/null || tesht.Skip 'tmux is not installed'
+}
+
+# serverAlive reports whether `pid` is a live (not zombie) process named
+# "tmux: server".
+serverAlive() {
+  local pid=$1 stat_='' comm_=''
+  { read -r stat_ </proc/$pid/stat; } 2>/dev/null || return 1
+  { read -r comm_ </proc/$pid/comm; } 2>/dev/null || return 1
+  stat_=${stat_##*) }
+  [[ ${stat_:0:1} != Z && $comm_ == 'tmux: server' ]]
+}
+
+# processAlive reports whether `pid` is a live (not zombie) process.
+processAlive() {
+  local pid=$1 stat_=''
+  { read -r stat_ </proc/$pid/stat; } 2>/dev/null || return 1
+  stat_=${stat_##*) }
+  [[ ${stat_:0:1} != Z ]]
+}
+
+# serversFixture writes to `file` a test file whose test starts three tmux
+# servers the run must reap -- one on `-L x`, one on the default socket and one
+# on `-S` inside a tesht.MktempDir dir -- and one it must spare, on a socket in
+# $Outside. It records each server's pid in $Out (x.pid, bare.pid, s.pid,
+# keep.pid), touches $Out/up, then runs $Hold (default `:`).
+serversFixture() {
+  local file=$1
+  cat >$file <<'  END'
+  test_servers() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    local d
+    tesht.MktempDir d || return 128
+    tmux -f /dev/null -L x new-session -d sleep 300
+    tmux -f /dev/null new-session -d sleep 300
+    tmux -f /dev/null -S $d/s new-session -d sleep 300
+    tmux -f /dev/null -S $Outside/keep new-session -d sleep 300
+    tmux -L x display -p '#{pid}' >$Out/x.pid
+    tmux display -p '#{pid}' >$Out/bare.pid
+    tmux -S $d/s display -p '#{pid}' >$Out/s.pid
+    tmux -S $Outside/keep display -p '#{pid}' >$Out/keep.pid
+    touch $Out/up
+    eval "${Hold:-:}"
+  }
+  END
+}
+
+# serversGone prints which of the servers serversFixture recorded in `out` are
+# still alive, as "name=alive" or "name=gone", one per line.
+serversGone() {
+  local out=$1 name pid_
+  for name in x bare s keep; do
+    pid_=''
+    [[ ! -s $out/$name.pid ]] || pid_=$(<$out/$name.pid)
+    if [[ -n $pid_ ]] && serverAlive "$pid_"; then
+      echo $name=alive
+    else
+      echo $name=gone
+    fi
+  done
+}
+
+# test_reap_ends_its_tmux_servers_at_exit verifies a run that ends normally ends
+# every tmux server listening inside its run directory, whether started with -L,
+# with no socket option or with -S under tesht.MktempDir, and spares a server on
+# a socket outside it.
+test_reap_ends_its_tmux_servers_at_exit() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  serversFixture $dir/servers_test.bash
+  tesht.Defer "tmux -S $dir/keep kill-server 2>/dev/null"
+
+  ## act
+  local rc
+  (cd $dir && Out=$dir/out Outside=$dir "${TopLevelT[@]}" $TESHT_PATHT servers_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
+    tesht.AssertGot "$(<$dir/stderr)" ''
+  END
+}
+
+# test_reap_runs_when_the_run_is_terminated verifies TERM to a backgrounded
+# run's process group ends the run's own tmux servers at once, while a test is
+# still running, exits 143, and signals nothing else: a server the test started
+# on a socket outside the run directory survives.
+test_reap_runs_when_the_run_is_terminated() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  serversFixture $dir/servers_test.bash
+  tesht.Defer "tmux -S $dir/keep kill-server 2>/dev/null"
+
+  set -m
+  Out=$dir/out Outside=$dir Hold='sleep 30' "${TopLevelT[@]}" $TESHT_PATHT $dir/servers_test.bash >$dir/stdout 2>$dir/stderr &
+  local -i pid=$! try
+  set +m
+  for (( try = 0; try < 100; try++ )); do
+    [[ -e $dir/out/up ]] && break
+    sleep 0.1
+  done
+  [[ -e $dir/out/up ]] || { kill -KILL -- -$pid 2>/dev/null; tesht.Log 'the fixture never started its servers'; return 1; }
+
+  ## act
+  local -i startSec=$SECONDS rc=0
+  kill -TERM -- -$pid
+  wait $pid || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 143
+    tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
+    (( SECONDS - startSec < 10 )) || { tesht.Log "the run took $(( SECONDS - startSec ))s to stop"; return 1; }
+  END
+}
+
+# test_reap_covers_a_killed_worker verifies a -p worker killed before it could
+# reap leaves nothing behind: the top-level run reaps its subdirectory.
+test_reap_covers_a_killed_worker() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  serversFixture $dir/servers_test.bash
+  echo 'test_other() { :; }' >$dir/other_test.bash
+  tesht.Defer "tmux -S $dir/keep kill-server 2>/dev/null"
+
+  ## act
+  # The worker leads its own process group: the test kills its group leader only.
+  local rc
+  # shellcheck disable=SC2016 # $BASHPID expands in the fixture, not here
+  (cd $dir && Out=$dir/out Outside=$dir Hold='kill -KILL $(( $(ps -o pgid= -p $BASHPID) ))' "${TopLevelT[@]}" $TESHT_PATHT -p 2 servers_test.bash other_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 1
+    tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
+  END
+}
+
+# test_reap_ends_a_workers_servers_when_its_file_ends verifies a -p worker reaps
+# its own subdirectory when its file ends, while a sibling worker still runs and
+# keeps its server.
+test_reap_ends_a_workers_servers_when_its_file_ends() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  cat >$dir/a_test.bash <<'  END'
+  test_a() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L a new-session -d sleep 300
+    tmux -L a display -p '#{pid}' >$Out/a.pid
+  }
+  END
+  cat >$dir/b_test.bash <<'  END'
+  test_b() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L b new-session -d sleep 300
+    tmux -L b display -p '#{pid}' >$Out/b.pid
+    local -i try
+    for (( try = 0; try < 100; try++ )); do
+      [[ -s $Out/a.pid ]] && break
+      sleep 0.1
+    done
+    for (( try = 0; try < 100; try++ )); do
+      alive $(<$Out/a.pid) || break
+      sleep 0.1
+    done
+    { alive $(<$Out/a.pid) && echo a=alive || echo a=gone; } >$Out/result
+    { alive $(<$Out/b.pid) && echo b=alive || echo b=gone; } >>$Out/result
+  }
+  alive() {
+    local stat_='' comm_=''
+    { read -r stat_ </proc/$1/stat; read -r comm_ </proc/$1/comm; } 2>/dev/null || return 1
+    stat_=${stat_##*) }
+    [[ ${stat_:0:1} != Z && $comm_ == 'tmux: server' ]]
+  }
+  END
+
+  ## act
+  local rc
+  (cd $dir && Out=$dir/out "${TopLevelT[@]}" $TESHT_PATHT -p 2 a_test.bash b_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  local -i bPid
+  bPid=$(<$dir/out/b.pid)
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$(<$dir/out/result)" $'a=gone\nb=alive'
+    ! serverAlive $bPid || { tesht.Log "b's server outlived the run"; return 1; }
+  END
+}
+
+# test_reap_spares_the_server_TMUX_names verifies a bare tmux in a test run from
+# inside a tmux session reaches the server TMUX names, and the run never
+# signals that server.
+test_reap_spares_the_server_TMUX_names() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  tmux -f /dev/null -S $dir/op new-session -d sleep 300
+  tesht.Defer "tmux -S $dir/op kill-server 2>/dev/null"
+  local -i opPid
+  opPid=$(tmux -S $dir/op display -p '#{pid}')
+  echo 'test_bare() { tmux -f /dev/null new-session -d -s fromtest sleep 300; }' >$dir/bare_test.bash
+
+  ## act
+  local rc
+  (cd $dir && env -u TESHT_RUN_ID -u TESHT_RUN_DIR -u TMUX_TMPDIR TMUX=$dir/op,$opPid,0 $TESHT_PATHT bare_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    serverAlive $opPid || { tesht.Log 'the TMUX server was signalled'; return 1; }
+    tmux -S $dir/op has-session -t fromtest || { tesht.Log 'the bare tmux did not reach the TMUX server'; return 1; }
+  END
+}
+
+# test_reap_leaves_nested_runs_to_their_owner verifies a tesht started inside a
+# run reaps nothing of it -- the outer test's server and the nested test's
+# server both outlive the nested tesht -- while a tesht started under env -i is a
+# run of its own and reaps its own server; the owning run reaps the rest.
+test_reap_leaves_nested_runs_to_their_owner() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  cat >$dir/outer_test.bash <<'  END'
+  test_outer() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L outer new-session -d sleep 300
+    tmux -L outer display -p '#{pid}' >$Out/outer.pid
+    $Tesht nested_test.bash >/dev/null 2>&1 || true
+    env -i PATH=$PATH HOME=$HOME Out=$Out $Tesht own_test.bash >/dev/null 2>&1 || true
+    { alive $(<$Out/outer.pid) && echo outer=alive || echo outer=gone; } >$Out/result
+    { alive $(<$Out/nested.pid) && echo nested=alive || echo nested=gone; } >>$Out/result
+    { alive $(<$Out/own.pid) && echo own=alive || echo own=gone; } >>$Out/result
+  }
+  alive() {
+    local stat_='' comm_=''
+    { read -r stat_ </proc/$1/stat; read -r comm_ </proc/$1/comm; } 2>/dev/null || return 1
+    stat_=${stat_##*) }
+    [[ ${stat_:0:1} != Z && $comm_ == 'tmux: server' ]]
+  }
+  END
+  cat >$dir/nested_test.bash <<'  END'
+  test_nested() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L nested new-session -d sleep 300
+    tmux -L nested display -p '#{pid}' >$Out/nested.pid
+  }
+  END
+  cat >$dir/own_test.bash <<'  END'
+  test_own() {
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L own new-session -d sleep 300
+    tmux -L own display -p '#{pid}' >$Out/own.pid
+  }
+  END
+
+  ## act
+  local rc
+  (cd $dir && Out=$dir/out Tesht=$TESHT_PATHT "${TopLevelT[@]}" $TESHT_PATHT outer_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  local -i outerPid nestedPid
+  outerPid=$(<$dir/out/outer.pid)
+  nestedPid=$(<$dir/out/nested.pid)
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$(<$dir/out/result)" $'outer=alive\nnested=alive\nown=gone'
+    ! serverAlive $outerPid || { tesht.Log "the outer server outlived its run"; return 1; }
+    ! serverAlive $nestedPid || { tesht.Log "the nested server outlived the owning run"; return 1; }
+  END
+}
+
+# DaemonPyT is a python program that listens on the unix socket named by its
+# first argument, writes its pid to the file named by its second, and sleeps.
+# Its third argument, when given, is a name it takes for itself and a promise
+# to ignore TERM.
+DaemonPyT='
+import ctypes, os, signal, socket, sys, time
+if len(sys.argv) > 3:
+    ctypes.CDLL(None).prctl(15, sys.argv[3].encode(), 0, 0, 0)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(1)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+time.sleep(60)
+'
+
+# daemonFixture writes to `file` a test file whose test starts the python
+# daemon in $DaemonPy on $TESHT_RUN_DIR/`sock` (with $DaemonName as its extra
+# argument when set), waits for its pid in $Out/d.pid, and a test that fails.
+daemonFixture() {
+  local file=$1 sock=$2
+  cat >$file <<END
+test_daemon() {
+  setsid python3 -c "\$DaemonPy" \$TESHT_RUN_DIR/$sock \$Out/d.pid \${DaemonName:-} </dev/null >/dev/null 2>&1 &
+  local -i try
+  for (( try = 0; try < 100; try++ )); do
+    [[ -s \$Out/d.pid ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+test_fails() { return 1; }
+END
+}
+
+# test_reap_names_a_daemon_it_does_not_signal verifies a non-tmux process holding
+# a socket inside the run directory is named on stderr, before the result
+# lines, and never signalled; that the gates' formats hold (FAIL lines start
+# with "--- FAIL<TAB>", the P/T tally is the last line); and that no
+# environment text reaches the output.
+test_reap_names_a_daemon_it_does_not_signal() {
+  command -v python3 >/dev/null || tesht.Skip 'python3 is not installed'
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  daemonFixture $dir/daemon_test.bash d.sock
+  local sentinel=tesht-sentinel-$RANDOM$RANDOM
+
+  ## act
+  local rc
+  (cd $dir && Out=$dir/out DaemonPy=$DaemonPyT TESHT_SENTINEL=$sentinel "${TopLevelT[@]}" $TESHT_PATHT daemon_test.bash >all 2>&1) && rc=$? || rc=$?
+
+  ## assert
+  local -i daemonPid
+  daemonPid=$(<$dir/out/d.pid)
+  tesht.Defer "kill $daemonPid 2>/dev/null"
+  local allLines
+  allLines=$(sed 's/\x1b\[[0-9;]*m//g' $dir/all | tr '\r' '\n' | grep -v '^[[:space:]]*$')
+  local leftLine_
+  leftLine_=$(grep -n '^tesht: left running: ' <<<"$allLines" || true)
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 1
+    processAlive $daemonPid || { tesht.Log 'the daemon was signalled'; return 1; }
+    [[ $leftLine_ =~ ^[0-9]+:'tesht: left running: d.sock held by '$daemonPid'(python3'[^\)]*')'$ ]] || { tesht.Log "want one left-running line naming the daemon, got: $leftLine_"; return 1; }
+    (( ${leftLine_%%:*} < $(grep -n -P '^(PASS|FAIL)\t' <<<"$allLines" | cut -d: -f1) )) || { tesht.Log "the left-running line must precede the result line: $allLines"; return 1; }
+    tesht.AssertGot "$(grep -cP '^--- FAIL\t' <<<"$allLines")" 1
+    [[ $(tail -n 1 <<<"$allLines") =~ ^[0-9]+/[0-9]+$ ]] || { tesht.Log "the tally must be the last line: $allLines"; return 1; }
+    [[ $allLines != *"$sentinel"* ]] || { tesht.Log 'environment text reached the output'; return 1; }
+  END
+}
+
+# test_reap_kills_a_server_that_ignores_term verifies a tmux server still
+# holding its socket when TESHT_REAP_GRACE ends is killed.
+test_reap_kills_a_server_that_ignores_term() {
+  command -v python3 >/dev/null || tesht.Skip 'python3 is not installed'
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  daemonFixture $dir/daemon_test.bash stubborn.sock
+
+  ## act
+  local rc
+  (cd $dir && Out=$dir/out DaemonPy=$DaemonPyT DaemonName='tmux: server' TESHT_REAP_GRACE=0.3 "${TopLevelT[@]}" $TESHT_PATHT --run test_daemon daemon_test.bash >stdout 2>stderr) && rc=$? || rc=$?
+
+  ## assert
+  local -i daemonPid
+  daemonPid=$(<$dir/out/d.pid)
+  tesht.Defer "kill -KILL $daemonPid 2>/dev/null"
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    ! processAlive $daemonPid || { tesht.Log 'a server that ignores TERM survived the grace period'; return 1; }
+    tesht.AssertGot "$(<$dir/stderr)" ''
+  END
+}
+
+# test_run_exports_a_private_dir_and_marker verifies a top-level run gives its
+# tests a private run directory of at most 48 bytes as TESHT_RUN_DIR and
+# TMUX_TMPDIR, puts tesht.MktempDir dirs inside it, marks the run as
+# TESHT_RUN_ID=<boot_id>.<pid>.<starttime> naming the tesht process, and removes
+# the directory at exit.
+test_run_exports_a_private_dir_and_marker() {
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  cat >$dir/env_test.bash <<'  END'
+  test_env() {
+    local d
+    tesht.MktempDir d || return 128
+    printf '%s\n' "$TESHT_RUN_DIR" "$TMUX_TMPDIR" "$TESHT_RUN_ID" "$d" "$(stat -c '%a %U' $TESHT_RUN_DIR)" >$Out/env
+    local pid=${TESHT_RUN_ID#*.} stat_='' f
+    pid=${pid%%.*}
+    read -r stat_ </proc/$pid/stat
+    stat_=${stat_##*) }
+    IFS=' ' read -ra f <<<"$stat_"
+    echo ${f[19]} >$Out/start
+  }
+  END
+
+  ## act
+  (cd $dir && Out=$dir/out "${TopLevelT[@]}" $TESHT_PATHT env_test.bash >stdout 2>stderr) &
+  local -i pid=$! rc=0
+  wait $pid || rc=$?
+
+  ## assert
+  local -a env
+  mapfile -t env <$dir/out/env
+  local bootId=''
+  read -r bootId </proc/sys/kernel/random/boot_id
+  local runDir=${env[0]}
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    [[ $runDir =~ ^/tmp/tesht\.run\.[A-Za-z0-9]{6}$ ]] || { tesht.Log "unexpected run dir: $runDir"; return 1; }
+    (( ${#runDir} <= 48 )) || { tesht.Log "run dir longer than 48 bytes: $runDir"; return 1; }
+    tesht.AssertGot "${env[1]}" "$runDir"
+    [[ ${env[2]} =~ ^${bootId//-/}\.[0-9]+\.$(<$dir/out/start)$ ]] || { tesht.Log "unexpected marker: ${env[2]}"; return 1; }
+    [[ ${env[3]} == "$runDir"/* ]] || { tesht.Log "MktempDir outside the run dir: ${env[3]}"; return 1; }
+    tesht.AssertGot "${env[4]}" "700 $(id -un)"
+    [[ ! -e $runDir ]] || { tesht.Log "the run dir outlived the run: $runDir"; return 1; }
+  END
+}
+
+# test_reap_returns_a_sourcing_caller_its_state verifies a shell that sources
+# tesht and calls tesht.Main gets its servers reaped before tesht.Main returns,
+# gets TESHT_RUN_DIR, TESHT_RUN_ID and TMUX_TMPDIR back as they were, and keeps
+# its own EXIT trap.
+test_reap_returns_a_sourcing_caller_its_state() {
+  needTmux
+
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  mkdir $dir/out
+  cat >$dir/src_test.bash <<'  END'
+  test_src() {
+    unset TMUX
+    [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
+    tmux -f /dev/null -L src new-session -d sleep 300
+    tmux -L src display -p '#{pid}' >$Out/src.pid
+  }
+  END
+  cat >$dir/caller <<'  END'
+  source "$1" src_test.bash
+  trap 'echo caller-exit-trap' EXIT
+  tesht.Main '' src_test.bash >/dev/null
+  pid=$(<$Out/src.pid)
+  [[ -e /proc/$pid ]] && echo server=alive || echo server=gone
+  echo "dir=${TESHT_RUN_DIR-unset} id=${TESHT_RUN_ID-unset} tmuxdir=${TMUX_TMPDIR-unset}"
+  END
+
+  ## act
+  local gotLines rc
+  gotLines=$(cd $dir && Out=$dir/out "${TopLevelT[@]}" bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$gotLines" $'server=gone\ndir=unset id=unset tmuxdir=unset\ncaller-exit-trap'
+  END
+}
