@@ -64,11 +64,20 @@ the run is reaped; it is installed only once per shell.
   kept and runs after the reap, with the exit status unchanged: the trap calls
   `tesht.exitReap && :`, which hands a non-zero status on without tripping `set -e`
   inside the trap.
-- INT, TERM and HUP exit through that trap. tesht sets no trap of its own for them: bash
-  runs the EXIT trap when an untrapped fatal signal arrives, at once, even while a test
-  is running in the foreground, and then exits with 128 plus the signal number. A trap
-  for the signal would instead wait for the running test to end. Under `-p` the workers'
-  signal traps stop their process groups and exit, and the exit reaches the same trap.
+- Serially, INT, TERM and HUP exit through that trap. tesht sets no trap of its own for
+  them: bash runs the EXIT trap when an untrapped fatal signal arrives and then exits
+  with 128 plus the signal number. TERM and HUP act at once, even while a test is
+  running in the foreground. INT acts at once when the foreground test dies of it too,
+  as with Ctrl-C at a terminal, which signals the whole foreground group. An INT sent
+  to the tesht process alone waits for the running test: bash waits for a foreground
+  child and exits on INT only if the child died of it. A trap for the signal would
+  instead wait for the running test to end in every case.
+- Under `-p`, `tesht.testFiles` traps INT, TERM and HUP while its workers run. The trap
+  stops each worker's process group (TERM, up to 2 s, then KILL) and calls `exit` with
+  128 plus the signal number, which runs the same EXIT trap. The workers are gone before
+  the reap reads `/proc/net/unix`, so no worker test can start a server after the scan.
+  The one residual is a server that a killed `tmux` client had already forked but that
+  had not yet bound its socket.
 - A `-p` worker reaps its own subdirectory after its file finishes and before it writes
   its counts, appending anything it prints to that file's buffered stderr. A worker that
   was killed before it could reap is covered by the top-level reap, which takes in every
@@ -122,7 +131,9 @@ The reaper cannot see these, and they stay the test author's to clean up:
 - a server on a socket outside the run directory (`-S /elsewhere/sock`, or a test that
   sets its own `TMUX_TMPDIR` or runs under `env -i`);
 - a server started outside tesht's process tree, for example under `systemd-run --user`;
-- any process that holds no socket inside the run directory.
+- any process that holds no socket inside the run directory;
+- a tmux server that closes its listening socket after TERM but does not exit: KILL goes
+  only to a process that still holds the socket, so such a server keeps running.
 
 Non-tmux holders of a socket inside the run directory are named but never signalled.
 
@@ -137,7 +148,9 @@ HEAD holds a `*_test.bash` file containing `tesht.`. `--root DIR` replaces the l
 
 **One pass.** For each repository, at its recorded HEAD in a detached temporary worktree
 (created with hooks disabled, removed afterwards), the survey runs
-`<tesht> -p 2 <test files>` from the worktree root, one repository per
+`<tesht> -p 2 <test files>` from the worktree root, where the test files are the
+`*_test.bash` files that contain `tesht.` (a file that never calls tesht, such as a
+standalone script's own self-test, is left out), one repository per
 `loadslot run --wait 0` admission, the same way for every tesht. The admission's own
 process holds the slot; the suite runs with the slot's file descriptor closed and
 `LOADSLOT_HELD` unset, so a process a suite leaves running (a tmux server under the
@@ -148,7 +161,8 @@ limit, `--timeout SECS` (default 3600).
 `${XDG_STATE_HOME:-~/.local/state}/tandem/survey/` (directory 0700, files 0600). It
 holds `key=value` header lines (`head=<sha>` of the tesht that ran, its path and
 sha256), one `repo` line per repository (path, HEAD, pass, skip and fail counts, exit
-status, wall and CPU seconds, and tmux servers that appeared and outlived the suite),
+status, wall and CPU seconds, and tmux servers that appeared and outlived the suite;
+that count takes in any of the user's tmux servers, so it is an upper bound),
 one `test` line per test name with its verdict, and `key=value` summary lines. Test
 output is never recorded. A name that repeats in one suite gets a `#2`, `#3` suffix in
 output order, which `-p` keeps stable.
@@ -159,15 +173,16 @@ sides ran the same commit; the baseline tesht is the file the baseline names if 
 sha256 still matches, else its blob at the baseline's `head=`. Candidates per test:
 
 - a new red: FAIL or FATAL now, PASS, SKIP or missing in the baseline;
-- a verdict change: any other difference except FAIL or FATAL turning PASS (counted as
-  `fixed`);
+- a fix: FAIL or FATAL in the baseline, PASS now;
+- a verdict change: any other difference;
 - a suite whose exit status went from 0 to non-zero with no test-level difference.
 
 The confirm rule: each repository with candidates is re-run once under each tesht,
 limited with `--run` to the candidates' test functions (the whole suite for a suite-level
-candidate). A candidate counts only if it reproduces under the new tesht and not under
-the baseline; otherwise it is flaky. The summary lines are `new_reds=`,
-`verdict_changes=`, `fixed=`, `flaky=`, `cpu_regressions=` (CPU above 1.25 times the
+candidate). A candidate, a fix included, counts only if it reproduces under the new
+tesht and not under the baseline; otherwise it is flaky. The summary lines are
+`new_reds=`, `verdict_changes=`, `fixed=` (confirmed fixes), `flaky=`,
+`cpu_regressions=` (CPU above 1.25 times the
 baseline plus 10 s, at the same commit) and `slot_hours=`, the summed wall time of
 every admission of the pass, re-runs included. The command prints the summary lines,
 the record's path and its sha256 on stdout; test names stay in the file.
@@ -175,5 +190,6 @@ the record's path and its sha256 on stdout; test names stay in the file.
 **Canary.** `--canary` runs two fixture repositories from `scripts/testdata/` through a
 baseline pass and a comparison pass in a scratch state directory, without loadslot. The
 new tesht is a wrapper that sets `SURVEY_CANARY_NEW=1`, under which one fixture test
-turns red, one turns a pass into a skip, and one fails only on its first run. The canary
-must print `new_reds=1`, `verdict_changes=1` and `flaky=1`.
+turns red, one turns a pass into a skip, one fails only on its first run, and one that
+fails under the baseline passes. The canary must print `new_reds=1`, `verdict_changes=1`,
+`fixed=1` and `flaky=1`.
