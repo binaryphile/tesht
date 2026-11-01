@@ -1086,7 +1086,8 @@ tesht.endRun() {
   RUN_OWNER_T=''
   local restore
   for restore in "${RUN_RESTORE_T[@]}"; do
-    eval $restore
+    # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS
+    eval "$restore"
   done
 }
 

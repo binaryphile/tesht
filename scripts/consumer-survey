@@ -350,21 +350,15 @@ compareRepo() {
   # A baseline CPU of 0.0 is unmeasured (a record made before CPU was measured).
   ! awk -v n=$newCpu -v b=$baseCpu 'BEGIN { exit !(b > 0 && n > b * 1.25 + 10) }' || CPU_REGRESSIONS+=1
 
-  # candidates: name -> red or change; a FAIL-to-PASS name is only counted as fixed
+  # candidates: name -> red, fixed or change; each goes through the confirm rule
   local -A cand=()
   local class=none
   for name in "${!base[@]}" "${!new[@]}"; do
     [[ -z ${cand[$name]:-} ]] || continue
     classify class ${base[$name]:-MISSING} ${new[$name]:-MISSING}
-    case $class in
-      red|change ) cand[$name]=$class;;
-      fixed      ) FIXED+=1; cand[$name]=fixed;;
-    esac
+    [[ $class == none ]] || cand[$name]=$class
   done
-  local -a candNames=()
-  for name in "${!cand[@]}"; do
-    [[ ${cand[$name]} == fixed ]] || candNames+=( $name )
-  done
+  local -a candNames=( "${!cand[@]}" )
 
   local regex_=''
   if (( ${#candNames[@]} == 0 )); then
@@ -398,6 +392,7 @@ compareRepo() {
     fi
     case ${cand[$name]}:$outcome in
       red:counted    ) NEW_REDS+=1;;
+      fixed:counted  ) FIXED+=1;;
       change:counted ) VERDICT_CHANGES+=1;;
       *:flaky        ) FLAKY+=1;;
     esac
