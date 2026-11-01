@@ -2037,6 +2037,24 @@ serversGone() {
   done
 }
 
+# serversEndMs waits up to `limitMs` milliseconds after `startUs` (microseconds,
+# from EPOCHREALTIME) for the x, bare and s servers recorded in `out` to be gone,
+# and prints the milliseconds it took. It returns 1 if they outlast the limit.
+serversEndMs() {
+  local out=$1 startUs=$2 limitMs=$3 name
+  local -i elapsedMs alive
+  while :; do
+    elapsedMs=$(( (${EPOCHREALTIME/[.,]/} - startUs) / 1000 ))
+    alive=0
+    for name in x bare s; do
+      ! serverAlive "$(<$out/$name.pid)" || alive=1
+    done
+    (( alive )) || { echo $elapsedMs; return 0; }
+    (( elapsedMs < limitMs )) || { echo $elapsedMs; return 1; }
+    sleep 0.05
+  done
+}
+
 # test_reap_ends_its_tmux_servers_at_exit verifies a run that ends normally ends
 # every tmux server listening inside its run directory, whether started with -L,
 # with no socket option or with -S under tesht.MktempDir, and spares a server on
@@ -2064,9 +2082,9 @@ test_reap_ends_its_tmux_servers_at_exit() {
 }
 
 # test_reap_runs_when_the_run_is_terminated verifies TERM to a backgrounded
-# run's process group ends the run's own tmux servers at once, while a test is
-# still running, exits 143, and signals nothing else: a server the test started
-# on a socket outside the run directory survives.
+# run's process group ends the run's own tmux servers within the default 2 s
+# grace, while a test is still running, exits 143, and signals nothing else: a
+# server the test started on a socket outside the run directory survives.
 test_reap_runs_when_the_run_is_terminated() {
   needTmux
 
@@ -2088,15 +2106,17 @@ test_reap_runs_when_the_run_is_terminated() {
   [[ -e $dir/out/up ]] || { kill -KILL -- -$pid 2>/dev/null; tesht.Log 'the fixture never started its servers'; return 1; }
 
   ## act
-  local -i startSec=$SECONDS rc=0
+  local -i startUs=${EPOCHREALTIME/[.,]/} rc=0 endedMs inTime=0
   kill -TERM -- -$pid
+  # Measured kill-to-gone, serial: 323-1033 ms idle, 511-890 ms with 4 busy loops on 4 CPUs.
+  endedMs=$(serversEndMs $dir/out $startUs 2000) && inTime=1
   wait $pid || rc=$?
 
   ## assert
   tesht.Softly <<'  END'
     tesht.AssertRC $rc 143
     tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
-    (( SECONDS - startSec < 10 )) || { tesht.Log "the run took $(( SECONDS - startSec ))s to stop"; return 1; }
+    (( inTime )) || { tesht.Log "the servers outlived the 2 s grace: ${endedMs}ms"; return 1; }
   END
 }
 
@@ -2110,13 +2130,13 @@ test_reap_runs_when_the_run_is_terminated() {
 test_reap_runs_when_the_run_is_signalled() {
   needTmux
 
-  local -A case1=([name]='INT to the group, serial'  [sig]=INT  [to]=group [par]=0 [want]=130)
-  local -A case2=([name]='HUP to tesht, serial'      [sig]=HUP  [to]=pid   [par]=0 [want]=129)
-  local -A case3=([name]='TERM to tesht, serial'     [sig]=TERM [to]=pid   [par]=0 [want]=143)
-  local -A case4=([name]='TERM to tesht, -p'         [sig]=TERM [to]=pid   [par]=2 [want]=143)
-  local -A case5=([name]='INT to tesht, -p'          [sig]=INT  [to]=pid   [par]=2 [want]=130)
-  local -A case6=([name]='INT to the group, -p'      [sig]=INT  [to]=group [par]=2 [want]=130)
-  local -A case7=([name]='HUP to the group, -p'      [sig]=HUP  [to]=group [par]=2 [want]=129)
+  local -A case1=([name]='INT to the group, serial'  [sig]=INT  [to]=group [par]=0 [want]=130 [limitMs]=2000)
+  local -A case2=([name]='HUP to tesht, serial'      [sig]=HUP  [to]=pid   [par]=0 [want]=129 [limitMs]=2000)
+  local -A case3=([name]='TERM to tesht, serial'     [sig]=TERM [to]=pid   [par]=0 [want]=143 [limitMs]=2000)
+  local -A case4=([name]='TERM to tesht, -p'         [sig]=TERM [to]=pid   [par]=2 [want]=143 [limitMs]=4000)
+  local -A case5=([name]='INT to tesht, -p'          [sig]=INT  [to]=pid   [par]=2 [want]=130 [limitMs]=4000)
+  local -A case6=([name]='INT to the group, -p'      [sig]=INT  [to]=group [par]=2 [want]=130 [limitMs]=4000)
+  local -A case7=([name]='HUP to the group, -p'      [sig]=HUP  [to]=group [par]=2 [want]=129 [limitMs]=4000)
 
   subtest() {
     local casename=$1
@@ -2147,19 +2167,24 @@ test_reap_runs_when_the_run_is_signalled() {
     [[ -e $dir/out/up ]] || { kill -KILL -- -$pid 2>/dev/null; tesht.Log 'the fixture never started its servers'; return 1; }
 
     ## act
-    local -i startSec=$SECONDS rc=0
+    local -i startUs=${EPOCHREALTIME/[.,]/} rc=0 endedMs inTime=0
     if [[ $to == group ]]; then
       kill -$sig -- -$pid
     else
       kill -$sig $pid
     fi
+    # Serially the reap starts at once: the 2 s grace bounds it. Under -p the
+    # workers' groups are stopped first (up to 2 s, then KILL), so the bound is
+    # 4 s; measured kill-to-exit under -p: 754-1636 ms idle, 1252-1961 ms with
+    # 4 busy loops on 4 CPUs.
+    endedMs=$(serversEndMs $dir/out $startUs $limitMs) && inTime=1
     wait $pid || rc=$?
 
     ## assert
     tesht.Softly <<'    END'
       tesht.AssertRC $rc $want
       tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
-      (( SECONDS - startSec < 10 )) || { tesht.Log "the run took $(( SECONDS - startSec ))s to stop"; return 1; }
+      (( inTime )) || { tesht.Log "the servers outlived ${limitMs}ms: ${endedMs}ms"; return 1; }
     END
   }
 
@@ -2445,6 +2470,85 @@ test_reap_kills_a_server_that_ignores_term() {
     tesht.AssertRC $rc 0
     ! processAlive $daemonPid || { tesht.Log 'a server that ignores TERM survived the grace period'; return 1; }
     tesht.AssertGot "$(<$dir/stderr)" ''
+  END
+}
+
+# test_endServers_spares_a_process_that_let_go_of_the_socket verifies the reaper
+# sends no signal, TERM included, to a target that is still the same process but
+# no longer holds the socket inode it was found holding.
+test_endServers_spares_a_process_that_let_go_of_the_socket() {
+  ## arrange
+  sleep 60 &
+  local -i pid=$!
+  tesht.Defer "kill $pid 2>/dev/null"
+  local state_='' start_=''
+  tesht.procStat $pid state_ start_
+  [[ -n $start_ ]] || { tesht.Log 'could not read the stand-in start time'; return 1; }
+
+  ## act
+  # Inode 4294967295 is held by no process.
+  TESHT_REAP_GRACE=0.2 tesht.endServers "$pid $start_ 4294967295"
+
+  ## assert
+  processAlive $pid || { tesht.Log 'a process that no longer holds the socket was signalled'; return 1; }
+}
+
+# test_reapDir_refuses_a_path_that_climbs_out_of_a_run_dir verifies the reap
+# removes nothing when handed a path that starts like a run directory but holds
+# "..": the directory it would resolve to survives.
+test_reapDir_refuses_a_path_that_climbs_out_of_a_run_dir() {
+  ## arrange
+  local anchor_ victim
+  anchor_=$(mktemp -d /tmp/tesht.run.XXXXXX) || return 128
+  [[ $anchor_ == /tmp/tesht.run.?* ]] || return 128
+  local anchor=$anchor_
+  tesht.Defer "rm -rf -- $anchor"
+  tesht.MktempDir victim || return 128
+  [[ $victim == /tmp/* ]] || return 128
+
+  ## act
+  tesht.reapDir $anchor/../${victim#/tmp/}
+
+  ## assert
+  [[ -d $victim ]] || { tesht.Log "a path climbing out of $anchor removed $victim"; return 1; }
+}
+
+# test_reapDir_spares_a_sibling_sharing_the_run_dirs_prefix verifies a server
+# listening in a directory whose name only starts with the run directory's name
+# (/tmp/tesht.run.abcdefx beside /tmp/tesht.run.abcdef) is never signalled.
+test_reapDir_spares_a_sibling_sharing_the_run_dirs_prefix() {
+  command -v python3 >/dev/null || tesht.Skip 'python3 is not installed'
+
+  ## arrange
+  local runDir_ dir
+  runDir_=$(mktemp -d /tmp/tesht.run.XXXXXX) || return 128
+  [[ $runDir_ == /tmp/tesht.run.?* ]] || return 128
+  local runDir=$runDir_
+  mkdir ${runDir}x
+  tesht.Defer "rm -rf -- $runDir ${runDir}x"
+  tesht.MktempDir dir || return 128
+  # The stand-in names itself "tmux: server" and ignores TERM, so only KILL would end it.
+  # shellcheck disable=SC9003 # DaemonPyT is a multi-line program and must stay one word
+  setsid python3 -c "$DaemonPyT" ${runDir}x/s $dir/d.pid 'tmux: server' </dev/null >/dev/null 2>&1 &
+  local -i try
+  for (( try = 0; try < 100; try++ )); do
+    [[ -s $dir/d.pid ]] && break
+    sleep 0.1
+  done
+  local daemonPid_=''
+  [[ ! -s $dir/d.pid ]] || daemonPid_=$(<$dir/d.pid)
+  [[ $daemonPid_ =~ ^[1-9][0-9]*$ ]] || { tesht.Log 'the stand-in never started'; return 1; }
+  local daemonPid=$daemonPid_
+  tesht.Defer "kill -KILL $daemonPid 2>/dev/null"
+
+  ## act
+  local errLines
+  errLines=$(TESHT_REAP_GRACE=0.2 tesht.reapDir $runDir 2>&1)
+
+  ## assert
+  tesht.Softly <<'  END'
+    processAlive $daemonPid || { tesht.Log "a server in ${runDir}x was signalled by the reap of $runDir"; return 1; }
+    tesht.AssertGot "$errLines" ''
   END
 }
 

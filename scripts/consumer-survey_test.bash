@@ -171,6 +171,36 @@ test_suite_runs_without_the_slot_fd() {
   END
 }
 
+# test_suite_runs_without_the_callers_tmux_or_run verifies a suite starts as a
+# top-level run of its own with private sockets, whatever the survey's caller
+# has: no TMUX or TMUX_PANE reaches it, and a caller's TESHT_RUN_ID,
+# TESHT_RUN_DIR and TMUX_TMPDIR do not make it a nested run.
+test_suite_runs_without_the_callers_tmux_or_run() {
+  ## arrange
+  local dir tesht
+  tesht.MktempDir dir || return 128
+  teshtRepo $dir tesht
+  admitStub $dir
+  mkdir -m 0700 $dir/callerrun
+  makeRepo $dir/root/a a_test.bash "test_env() { printf '%s\\n' \"\${TMUX-unset}\" \"\${TMUX_PANE-unset}\" \"\$TESHT_RUN_DIR\" \"\$TMUX_TMPDIR\" >$dir/env; }"
+
+  ## act
+  local rc
+  TMUX=/tmp/caller-tmux,1,0 TMUX_PANE=%9 TESHT_RUN_ID=caller.1.1 TESHT_RUN_DIR=$dir/callerrun TMUX_TMPDIR=$dir/callerrun \
+    loadslot=$dir/loadslot XDG_STATE_HOME=$dir/state $SurveyT --root $dir/root --tesht $tesht --out t.tsv >/dev/null 2>$dir/err && rc=$? || rc=$?
+
+  ## assert
+  local -a env_=( '' '' '' '' )
+  [[ ! -s $dir/env ]] || mapfile -t env_ <$dir/env
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "${env_[0]}" unset
+    tesht.AssertGot "${env_[1]}" unset
+    [[ ${env_[2]} == /tmp/tesht.run.* && ${env_[2]} != "$dir"/* ]] || { tesht.Log "want a run dir of its own, got TESHT_RUN_DIR=${env_[2]}"; return 1; }
+    tesht.AssertGot "${env_[3]}" "${env_[2]}"
+  END
+}
+
 # test_comparison_reruns_a_moved_repo_with_the_baseline_tesht verifies a repo
 # whose HEAD moved after the baseline is compared at its new HEAD under both
 # teshts: a test added since the baseline is no difference, and the pass costs
