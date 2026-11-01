@@ -129,9 +129,9 @@ tracked file without changing it can cause a miss, never a stale hit.
 
 ## Processes a run leaves behind
 
-A run exports `TESHT_RUN_ID` and a private `TESHT_RUN_DIR`, also `TMUX_TMPDIR` and
-home of `tesht.MktempDir` dirs. At exit tesht ends tmux servers listening there and
-names other holders; a `TMUX` server is untouched. See docs/design.md.
+A run exports `TESHT_RUN_ID` and a private `TESHT_RUN_DIR`, also its `TMUX_TMPDIR`
+and `tesht.MktempDir` base. At exit tesht ends tmux servers listening there (grace
+`TESHT_REAP_GRACE`), names other holders, spares a `TMUX` server. See docs/design.md.
 
 ## Test discovery
 

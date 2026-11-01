@@ -94,16 +94,20 @@ The reap of a directory `D`:
 2. If there is none, skip to step 6. Otherwise list the processes the user owns and read
    their `fd` links, keeping every holder of each socket's inode.
 3. A holder whose `comm` is `tmux: server` is a target. Record its pid and start time.
-4. Send TERM to each target, re-reading its start time just before the signal and
-   skipping it if the pid now belongs to another process. Poll every 0.1 s until every
-   target is gone (no `/proc` entry, a different start time, or a zombie) or
-   `TESHT_REAP_GRACE` seconds pass (default 2). Then send KILL to each target that still
-   holds the same socket inode, re-reading its start time again just before the signal.
+4. Send TERM to each target, re-reading its start time and its fd links just before
+   the signal and skipping it if the pid now belongs to another process or no longer
+   holds the socket's inode. Poll every 0.1 s until every target is gone (no `/proc`
+   entry, a different start time, or a zombie) or `TESHT_REAP_GRACE` seconds pass
+   (default 2). Then send KILL to each target that still holds the same socket inode,
+   re-reading its start time again just before the signal.
 5. For each socket with no tmux server holding it, print one line on stderr and signal
    nothing: `tesht: left running: <path relative to D> held by <pid>(<comm>)`, listing
    every holder, or `holder unknown` when no readable process holds it. Control
    characters in the path or `comm` print as `?`.
-6. Remove `D`.
+6. Remove `D`, but only when its path has the exact shape tesht creates:
+   `/tmp/tesht.run.` and six letters or digits, then any number of
+   `/w<N>.` plus six letters or digits for worker subdirectories. The reap refuses
+   any other path, so a path holding `..` never reaches `rm -rf`.
 
 Only the socket path, the fd links, `comm` and the start time are read; never a
 process's environment or command line, and nothing is written outside `D`.
@@ -148,7 +152,9 @@ HEAD holds a `*_test.bash` file containing `tesht.`. `--root DIR` replaces the l
 
 **One pass.** For each repository, at its recorded HEAD in a detached temporary worktree
 (created with hooks disabled, removed afterwards), the survey runs
-`<tesht> -p 2 <test files>` from the worktree root, where the test files are the
+`<tesht> -p 2 <test files>` from the worktree root, with `TMUX`, `TMUX_PANE`,
+`TMUX_TMPDIR`, `TESHT_RUN_ID` and `TESHT_RUN_DIR` removed from its environment (so each
+suite is a top-level run with private sockets, whatever shell launched the survey), where the test files are the
 `*_test.bash` files that contain `tesht.` (a file that never calls tesht, such as a
 standalone script's own self-test, is left out), one repository per
 `loadslot run --wait 0` admission, the same way for every tesht. The admission's own

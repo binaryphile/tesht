@@ -64,7 +64,7 @@ nothing in its key changed. Reference: [tesht.md](tesht.md) section "Result cach
   4. tesht finishes the files and finds every listening socket inside the run directory
      and the processes holding it.
   5. tesht ends each tmux server holding such a socket, confirming before each signal that
-     the process is still the one it found.
+     the process is still the one it found and still holds the socket.
   6. tesht names, on stderr, every other process holding a socket there, without
      signalling it.
   7. tesht removes the run directory and prints its result lines, the tally last.
@@ -95,7 +95,8 @@ nothing in its key changed. Reference: [tesht.md](tesht.md) section "Result cach
     1. tesht signals nothing and resumes at step 7.
   - 5a. A tmux server is still running when the grace period ends:
     1. If the same process still holds the same socket, tesht kills it. Resume at step 6.
-  - 5b. The process at that pid is no longer the one tesht found:
+  - 5b. The process at that pid is no longer the one tesht found, or no longer holds the
+    socket:
     1. tesht does not signal it. Resume at step 6.
 - **Technology & Data Variations:**
   - 3. A server may be started with `-L name`, with no socket option, or with
