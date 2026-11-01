@@ -347,7 +347,8 @@ compareRepo() {
   while IFS=$'\t' read -r name verdict; do new[$name]=$verdict; done <$dir/new/verdicts
   IFS=' ' read -r newRc wallMs newCpu leftover <$dir/new/result
 
-  ! awk -v n=$newCpu -v b=$baseCpu 'BEGIN { exit !(n > b * 1.25 + 10) }' || CPU_REGRESSIONS+=1
+  # A baseline CPU of 0.0 is unmeasured (a record made before CPU was measured).
+  ! awk -v n=$newCpu -v b=$baseCpu 'BEGIN { exit !(b > 0 && n > b * 1.25 + 10) }' || CPU_REGRESSIONS+=1
 
   # candidates: name -> red or change; a FAIL-to-PASS name is only counted as fixed
   local -A cand=()
@@ -480,9 +481,11 @@ cmdSuite() {
   fi
   endUs=${EPOCHREALTIME/[.,]/}
 
-  local timesLines cpu
-  timesLines=$(times)
-  safeRun cpu childCpuSeconds "$timesLines"
+  # `times` must run in this shell: inside $(...) it would report a subshell's
+  # children, which are none.
+  times >$out/times
+  local cpu
+  safeRun cpu childCpuSeconds "$(<$out/times)"
 
   local afterList pid
   local -i leftover=0
