@@ -99,6 +99,12 @@ The reap of a directory `D`:
 Only the socket path, the fd links, `comm` and the start time are read; never a
 process's environment or command line, and nothing is written outside `D`.
 
+**Residual window.** The start-time re-read narrows pid reuse but cannot close it: a
+target can exit between the re-read and `kill`, and its pid can be reused in that gap.
+Ordinary pid wrap-around that fast is not a practical risk; a process running as the same
+user could fork into the gap on purpose, but such a process can already signal every
+process of that user directly. Bash has no pidfd, which would close the window.
+
 ### The TMUX decision
 
 tesht leaves `TMUX` alone. A test run from inside a tmux session inherits `TMUX`, and a
