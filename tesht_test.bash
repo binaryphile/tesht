@@ -2002,7 +2002,7 @@ processAlive() {
 # keep.pid), touches $Out/up, then runs $Hold (default `:`).
 serversFixture() {
   local file=$1
-  cat >$file <<'  END'
+  sed 's/^  //' >$file <<'  END'
   test_servers() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2136,7 +2136,7 @@ test_reap_ends_a_workers_servers_when_its_file_ends() {
   local dir
   tesht.MktempDir dir || return 128
   mkdir $dir/out
-  cat >$dir/a_test.bash <<'  END'
+  sed 's/^  //' >$dir/a_test.bash <<'  END'
   test_a() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2144,7 +2144,7 @@ test_reap_ends_a_workers_servers_when_its_file_ends() {
     tmux -L a display -p '#{pid}' >$Out/a.pid
   }
   END
-  cat >$dir/b_test.bash <<'  END'
+  sed 's/^  //' >$dir/b_test.bash <<'  END'
   test_b() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2222,7 +2222,7 @@ test_reap_leaves_nested_runs_to_their_owner() {
   local dir
   tesht.MktempDir dir || return 128
   mkdir $dir/out
-  cat >$dir/outer_test.bash <<'  END'
+  sed 's/^  //' >$dir/outer_test.bash <<'  END'
   test_outer() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2241,7 +2241,7 @@ test_reap_leaves_nested_runs_to_their_owner() {
     [[ ${stat_:0:1} != Z && $comm_ == 'tmux: server' ]]
   }
   END
-  cat >$dir/nested_test.bash <<'  END'
+  sed 's/^  //' >$dir/nested_test.bash <<'  END'
   test_nested() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2249,7 +2249,7 @@ test_reap_leaves_nested_runs_to_their_owner() {
     tmux -L nested display -p '#{pid}' >$Out/nested.pid
   }
   END
-  cat >$dir/own_test.bash <<'  END'
+  sed 's/^  //' >$dir/own_test.bash <<'  END'
   test_own() {
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
     tmux -f /dev/null -L own new-session -d sleep 300
@@ -2330,8 +2330,11 @@ test_reap_names_a_daemon_it_does_not_signal() {
   (cd $dir && Out=$dir/out DaemonPy=$DaemonPyT TESHT_SENTINEL=$sentinel "${TopLevelT[@]}" $TESHT_PATHT daemon_test.bash >all 2>&1) && rc=$? || rc=$?
 
   ## assert
-  local -i daemonPid
-  daemonPid=$(<$dir/out/d.pid)
+  local daemonPid_=''
+  [[ ! -s $dir/out/d.pid ]] || daemonPid_=$(<$dir/out/d.pid)
+  # A missing pid must never become `kill 0`, which signals this whole group.
+  [[ $daemonPid_ =~ ^[1-9][0-9]*$ ]] || { tesht.Log "the daemon never started (rc=$rc)"; return 1; }
+  local daemonPid=$daemonPid_
   tesht.Defer "kill $daemonPid 2>/dev/null"
   local allLines
   allLines=$(sed 's/\x1b\[[0-9;]*m//g' $dir/all | tr '\r' '\n' | grep -v '^[[:space:]]*$')
@@ -2364,8 +2367,11 @@ test_reap_kills_a_server_that_ignores_term() {
   (cd $dir && Out=$dir/out DaemonPy=$DaemonPyT DaemonName='tmux: server' TESHT_REAP_GRACE=0.3 "${TopLevelT[@]}" $TESHT_PATHT --run test_daemon daemon_test.bash >stdout 2>stderr) && rc=$? || rc=$?
 
   ## assert
-  local -i daemonPid
-  daemonPid=$(<$dir/out/d.pid)
+  local daemonPid_=''
+  [[ ! -s $dir/out/d.pid ]] || daemonPid_=$(<$dir/out/d.pid)
+  # A missing pid must never become `kill -KILL 0`, which kills this whole group.
+  [[ $daemonPid_ =~ ^[1-9][0-9]*$ ]] || { tesht.Log "the server stand-in never started (rc=$rc)"; return 1; }
+  local daemonPid=$daemonPid_
   tesht.Defer "kill -KILL $daemonPid 2>/dev/null"
   tesht.Softly <<'  END'
     tesht.AssertRC $rc 0
@@ -2384,7 +2390,7 @@ test_run_exports_a_private_dir_and_marker() {
   local dir
   tesht.MktempDir dir || return 128
   mkdir $dir/out
-  cat >$dir/env_test.bash <<'  END'
+  sed 's/^  //' >$dir/env_test.bash <<'  END'
   test_env() {
     local d
     tesht.MktempDir d || return 128
@@ -2432,7 +2438,7 @@ test_reap_returns_a_sourcing_caller_its_state() {
   local dir
   tesht.MktempDir dir || return 128
   mkdir $dir/out
-  cat >$dir/src_test.bash <<'  END'
+  sed 's/^  //' >$dir/src_test.bash <<'  END'
   test_src() {
     unset TMUX
     [[ ${TMUX_TMPDIR:-} == /tmp/tesht.run.* ]] || return 1  # never the default socket
@@ -2440,12 +2446,14 @@ test_reap_returns_a_sourcing_caller_its_state() {
     tmux -L src display -p '#{pid}' >$Out/src.pid
   }
   END
-  cat >$dir/caller <<'  END'
+  sed 's/^  //' >$dir/caller <<'  END'
   source "$1" src_test.bash
   trap 'echo caller-exit-trap' EXIT
   tesht.Main '' src_test.bash >/dev/null
-  pid=$(<$Out/src.pid)
-  [[ -e /proc/$pid ]] && echo server=alive || echo server=gone
+  pid=$(<$Out/src.pid) stat_=''
+  { read -r stat_ </proc/$pid/stat; } 2>/dev/null
+  stat_=${stat_##*) }
+  [[ -n $stat_ && ${stat_:0:1} != Z ]] && echo server=alive || echo server=gone
   echo "dir=${TESHT_RUN_DIR-unset} id=${TESHT_RUN_ID-unset} tmuxdir=${TMUX_TMPDIR-unset}"
   END
 
