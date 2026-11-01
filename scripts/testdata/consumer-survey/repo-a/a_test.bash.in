@@ -1,0 +1,17 @@
+# Canary fixture for scripts/consumer-survey --canary. The survey copies this file
+# to a_test.bash in a scratch repository; the .in suffix keeps tesht and the
+# survey's own discovery from running it in place. SURVEY_CANARY_NEW is set only
+# by the canary's stand-in for the new tesht.
+
+test_stable() { tesht.AssertRC 0 0; }
+
+# test_turnsRed passes under the baseline tesht and fails under the new one.
+test_turnsRed() { [[ -z ${SURVEY_CANARY_NEW:-} ]]; }
+
+# test_flakyOnce fails only on its first run under the new tesht.
+test_flakyOnce() {
+  [[ -n ${SURVEY_CANARY_NEW:-} ]] || return 0
+  [[ ! -e $SURVEY_CANARY_DIR/flaky-ran ]] || return 0
+  touch $SURVEY_CANARY_DIR/flaky-ran
+  return 1
+}
