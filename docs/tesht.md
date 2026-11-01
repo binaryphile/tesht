@@ -127,6 +127,12 @@ Skipped tests are stored like passes, though a skip's reason may lie outside
 the key. A symlinked test file is keyed by its target's repo. Touching a
 tracked file without changing it can cause a miss, never a stale hit.
 
+## Processes a run leaves behind
+
+A run exports `TESHT_RUN_ID` and a private `TESHT_RUN_DIR`, also `TMUX_TMPDIR` and
+home of `tesht.MktempDir` dirs. At exit tesht ends tmux servers listening there and
+names other holders; a `TMUX` server is untouched. See docs/design.md.
+
 ## Test discovery
 
 Test files end in `_test.bash`. Test functions are named `test_*`. Tesht

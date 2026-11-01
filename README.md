@@ -305,6 +305,34 @@ The practical guarantee: write each test assuming a clean process state
 (it gets one), but treat the filesystem and external resources as shared
 and clean them up explicitly.
 
+## Processes a run leaves behind
+
+Each run gets a private directory, `/tmp/tesht.run.XXXXXX` (mode 0700),
+and exports three variables to its tests:
+
+- `TESHT_RUN_DIR` -- the run directory; `tesht.MktempDir` creates its
+  directories inside it
+- `TMUX_TMPDIR` -- the same directory, so a tmux server a test starts
+  with `-L name` or no socket option puts its socket there
+- `TESHT_RUN_ID` -- `<boot_id>.<pid>.<starttime>`, a marker that names
+  the run for tools outside tesht
+
+When the run ends, including on Ctrl-C, TERM or HUP, tesht ends every
+tmux server listening on a socket inside the run directory (TERM, then
+KILL after `TESHT_REAP_GRACE` seconds, default 2), names any other
+process holding a socket there on stderr (`tesht: left running: ...`)
+without signalling it, and removes the directory. The result lines and
+tally still come last. Under `-p` each file worker reaps its own
+subdirectory when its file ends. A tesht started by a test uses the
+outer run's directory and leaves the reaping to the outer run.
+
+tesht never touches a server outside the run directory: the one `TMUX`
+names (a bare `tmux` inside a tmux session reaches it), one on a `-S`
+path elsewhere, or one started outside tesht, such as under
+`systemd-run --user`. Clean those up in the test. A tesht killed with
+`kill -KILL` cannot reap; its servers stay until you end them or reboot.
+Design: [docs/design.md](docs/design.md).
+
 ## Best Practices
 
 1.  **Test file naming**: Use `*_test.bash` suffix matching the script name

@@ -69,6 +69,19 @@ Usage:
   Environment:
 
     TESHT_NO_SKIP=1     run tests that call tesht.Skip instead of skipping them
+    TESHT_REAP_GRACE=S  seconds a tmux server gets after TERM before KILL
+                        at the end of a run (default 2)
+
+  Processes a run leaves behind:
+
+    A run makes a private dir and exports it to tests as TESHT_RUN_DIR and
+    TMUX_TMPDIR (tesht.MktempDir dirs go there too), with the marker
+    TESHT_RUN_ID=<boot_id>.<pid>.<starttime>. At exit, including on INT,
+    TERM or HUP, tesht ends every tmux server listening on a socket inside
+    that dir, names other holders on stderr without signalling them, and
+    removes the dir. Servers outside it (the one TMUX names, a -S path
+    elsewhere) are never touched. A tesht run by a test leaves this to the
+    outer run. See docs/design.md.
 END
 
 GreenT=$'\033[38;5;82m'
