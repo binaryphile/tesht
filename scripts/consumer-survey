@@ -15,7 +15,9 @@ TESHT -p 2 FILES at its HEAD in a detached temporary worktree, one repository
 per loadslot admission, and records test names, verdicts and timings, never
 test output, in \${XDG_STATE_HOME:-~/.local/state}/tandem/survey/NAME (dir
 0700, file 0600). A suite runs without loadslot's slot fd, so a process it
-leaves running cannot hold the slot after its admission.
+leaves running cannot hold the slot after its admission, and without TMUX,
+TMUX_PANE, TMUX_TMPDIR, TESHT_RUN_ID and TESHT_RUN_DIR, so it is a top-level
+run with private sockets whatever shell launched the survey.
 
   --tesht PATH     the tesht to run (default: the tesht beside this script); it
                    must be committed, since the record names it by its head
@@ -470,9 +472,9 @@ cmdSuite() {
   startUs=${EPOCHREALTIME/[.,]/}
   if [[ ${LOADSLOT_HELD:-} =~ ^([0-9]+): ]]; then
     local slotFd=${BASH_REMATCH[1]}
-    (cd $wt && exec env -u LOADSLOT_HELD timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr {slotFd}>&- && rc=$? || rc=$?
+    (cd $wt && exec env -u LOADSLOT_HELD -u TMUX -u TMUX_PANE -u TMUX_TMPDIR -u TESHT_RUN_ID -u TESHT_RUN_DIR timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr {slotFd}>&- && rc=$? || rc=$?
   else
-    (cd $wt && exec timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr && rc=$? || rc=$?
+    (cd $wt && exec env -u TMUX -u TMUX_PANE -u TMUX_TMPDIR -u TESHT_RUN_ID -u TESHT_RUN_DIR timeout --kill-after=30 $limit $tesht -p 2 "${runArgs[@]}" "${files[@]}") </dev/null >$out/stdout 2>$out/stderr && rc=$? || rc=$?
   fi
   endUs=${EPOCHREALTIME/[.,]/}
 

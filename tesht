@@ -1117,11 +1117,15 @@ tesht.makeWorkerDir() {
 
 # tesht.reapDir ends every tmux server listening on a unix socket inside `dir`,
 # names on stderr any other process holding such a socket without signalling
-# it, and removes `dir`. It acts only on a directory under /tmp/tesht.run.
+# it, and removes `dir`. It acts only on a path shaped like a run directory or a
+# worker subdirectory of one (docs/design.md step 6).
 # Mechanism: docs/design.md section "What it signals".
 tesht.reapDir() {
   local dir=$1
-  [[ $dir == /tmp/tesht.run.?* ]] || return 0
+  # Only the exact shape tesht creates: a run dir, then any worker subdirs. A path
+  # holding ".." or anything else never reaches rm -rf.
+  local shape='^/tmp/tesht\.run\.[A-Za-z0-9]{6}(/w[0-9]+\.[A-Za-z0-9]{6})*$'
+  [[ $dir =~ $shape ]] || return 0
 
   # Listening sockets (flags 00010000) by inode; a deleted socket file stays listed.
   local -A sockPaths=()
@@ -1200,16 +1204,18 @@ tesht.reapSockets() {
   (( ${#lines[@]} == 0 )) || printf '%s\n' "${lines[@]}" | sort >&2
 }
 
-# tesht.endServers sends TERM to each target ("pid start inode"), waits up to
-# TESHT_REAP_GRACE seconds (default 2) for all of them to exit, then sends KILL to
-# each that still holds its socket inode. Before every signal it re-reads the
-# target's start time and skips a pid that now names another process.
+# tesht.endServers sends TERM to each target ("pid start inode") that still holds
+# its socket inode, waits up to TESHT_REAP_GRACE seconds (default 2) for all of
+# them to exit, then sends KILL to each that still holds its socket inode. Before
+# every signal it re-reads the target's start time and skips a pid that now names
+# another process.
 tesht.endServers() {
   local -a targets=( "$@" )
   local target pid='' start='' inode=''
 
   for target in "${targets[@]}"; do
     IFS=' ' read -r pid start inode <<<$target
+    tesht.isSameProcess $pid $start && tesht.holdsInode $pid $inode || continue
     if tesht.isSameProcess $pid $start; then kill -TERM $pid 2>/dev/null || true; fi
   done
 
