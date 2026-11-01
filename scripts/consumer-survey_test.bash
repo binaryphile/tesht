@@ -59,9 +59,9 @@ END
 }
 
 # test_canary_reports_each_planted_difference verifies the canary finds the red,
-# the pass-to-skip change and the first-run flake it plants, counts the always-red
-# test as no difference, prints counts but no test names, and leaves the real
-# state directory alone.
+# the pass-to-skip change, the fix and the first-run flake it plants, counts the
+# always-red test as no difference, prints counts but no test names, and leaves
+# the real state directory alone.
 test_canary_reports_each_planted_difference() {
   ## arrange
   local dir
@@ -76,9 +76,37 @@ test_canary_reports_each_planted_difference() {
     tesht.AssertRC $rc 0
     grep -qx 'new_reds=1' <<<"$gotLines" || { tesht.Log "want new_reds=1 in: $gotLines" "stderr: $(<$dir/err)"; return 1; }
     grep -qx 'verdict_changes=1' <<<"$gotLines" || { tesht.Log "want verdict_changes=1 in: $gotLines"; return 1; }
+    grep -qx 'fixed=1' <<<"$gotLines" || { tesht.Log "want fixed=1 in: $gotLines"; return 1; }
     grep -qx 'flaky=1' <<<"$gotLines" || { tesht.Log "want flaky=1 in: $gotLines"; return 1; }
     [[ $gotLines != *test_* ]] || { tesht.Log "stdout must carry no test names: $gotLines"; return 1; }
     [[ ! -e $dir/state ]] || { tesht.Log 'the canary wrote to the real state dir'; return 1; }
+  END
+}
+
+# test_comparison_confirms_a_fix_before_counting_it verifies a test that failed in
+# the baseline and passes now is re-run under both teshts like any other
+# difference, and counts as flaky, not fixed, when it passes under the baseline
+# tesht on the re-run.
+test_comparison_confirms_a_fix_before_counting_it() {
+  ## arrange
+  local dir tesht
+  tesht.MktempDir dir || return 128
+  teshtRepo $dir tesht
+  admitStub $dir
+  # test_a fails on its first run only, so the baseline records FAIL and every later run passes.
+  makeRepo $dir/root/a a_test.bash "test_a() { [[ ! -e $dir/ran ]] || return 0; touch $dir/ran; return 1; }"
+  loadslot=$dir/loadslot XDG_STATE_HOME=$dir/state $SurveyT --root $dir/root --tesht $tesht --out base.tsv >/dev/null 2>$dir/err || return 128
+
+  ## act
+  local gotLines rc
+  gotLines=$(loadslot=$dir/loadslot XDG_STATE_HOME=$dir/state $SurveyT --root $dir/root --tesht $tesht --baseline base.tsv --out cmp.tsv 2>>$dir/err) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    grep -qx 'fixed=0' <<<"$gotLines" || { tesht.Log "want fixed=0 in: $gotLines" "stderr: $(<$dir/err)"; return 1; }
+    grep -qx 'flaky=1' <<<"$gotLines" || { tesht.Log "want flaky=1 in: $gotLines"; return 1; }
+    grep -qx 'new_reds=0' <<<"$gotLines" || { tesht.Log "want new_reds=0 in: $gotLines"; return 1; }
   END
 }
 

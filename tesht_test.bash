@@ -2100,6 +2100,72 @@ test_reap_runs_when_the_run_is_terminated() {
   END
 }
 
+# test_reap_runs_when_the_run_is_signalled verifies INT, TERM and HUP end the
+# run's own tmux servers at once while a test is still running, serially and
+# under -p, whether the signal goes to the run's process group (Ctrl-C at a
+# terminal, a caller tearing down a job) or to the tesht process alone; the run
+# exits 128 plus the signal number, and a server on a socket outside the run
+# directory survives. (INT to the tesht process alone, serially, waits for the
+# running test by bash's design; see docs/design.md "When it runs".)
+test_reap_runs_when_the_run_is_signalled() {
+  needTmux
+
+  local -A case1=([name]='INT to the group, serial'  [sig]=INT  [to]=group [par]=0 [want]=130)
+  local -A case2=([name]='HUP to tesht, serial'      [sig]=HUP  [to]=pid   [par]=0 [want]=129)
+  local -A case3=([name]='TERM to tesht, serial'     [sig]=TERM [to]=pid   [par]=0 [want]=143)
+  local -A case4=([name]='TERM to tesht, -p'         [sig]=TERM [to]=pid   [par]=2 [want]=143)
+  local -A case5=([name]='INT to tesht, -p'          [sig]=INT  [to]=pid   [par]=2 [want]=130)
+  local -A case6=([name]='INT to the group, -p'      [sig]=INT  [to]=group [par]=2 [want]=130)
+  local -A case7=([name]='HUP to the group, -p'      [sig]=HUP  [to]=group [par]=2 [want]=129)
+
+  subtest() {
+    local casename=$1
+    eval "$(tesht.Inherit $casename)"
+
+    ## arrange
+    local dir
+    tesht.MktempDir dir || return 128
+    mkdir $dir/out
+    serversFixture $dir/servers_test.bash
+    echo 'test_other() { sleep 30; }' >$dir/other_test.bash
+    tesht.Defer "tmux -S $dir/keep kill-server 2>/dev/null"
+    local -a args=( $dir/servers_test.bash )
+    (( par == 0 )) || args=( -p $par $dir/servers_test.bash $dir/other_test.bash )
+
+    # A shell ignores signals that were ignored when it started, and a launcher
+    # such as loadslot starts this suite with INT ignored, so restore INT first.
+    set -m
+    Out=$dir/out Outside=$dir Hold='sleep 30' "${TopLevelT[@]}" --default-signal=INT $TESHT_PATHT "${args[@]}" >$dir/stdout 2>$dir/stderr &
+    local -i pid=$! try
+    set +m
+    # A signal to tesht alone leaves its foreground test running; end it with the group.
+    tesht.Defer "kill -KILL -- -$pid 2>/dev/null"
+    for (( try = 0; try < 100; try++ )); do
+      [[ -e $dir/out/up ]] && break
+      sleep 0.1
+    done
+    [[ -e $dir/out/up ]] || { kill -KILL -- -$pid 2>/dev/null; tesht.Log 'the fixture never started its servers'; return 1; }
+
+    ## act
+    local -i startSec=$SECONDS rc=0
+    if [[ $to == group ]]; then
+      kill -$sig -- -$pid
+    else
+      kill -$sig $pid
+    fi
+    wait $pid || rc=$?
+
+    ## assert
+    tesht.Softly <<'    END'
+      tesht.AssertRC $rc $want
+      tesht.AssertGot "$(serversGone $dir/out)" $'x=gone\nbare=gone\ns=gone\nkeep=alive'
+      (( SECONDS - startSec < 10 )) || { tesht.Log "the run took $(( SECONDS - startSec ))s to stop"; return 1; }
+    END
+  }
+
+  tesht.Run ${!case@}
+}
+
 # test_reap_covers_a_killed_worker verifies a -p worker killed before it could
 # reap leaves nothing behind: the top-level run reaps its subdirectory.
 test_reap_covers_a_killed_worker() {
@@ -2467,5 +2533,32 @@ test_reap_returns_a_sourcing_caller_its_state() {
   tesht.Softly <<'  END'
     tesht.AssertRC $rc 0
     tesht.AssertGot "$gotLines" $'server=gone\ndir=unset id=unset tmuxdir=unset\ncaller-exit-trap'
+  END
+}
+
+# test_reap_restores_a_callers_values_exactly verifies a sourcing caller that went
+# back to bash's default IFS gets its own TMUX_TMPDIR back byte for byte, runs of
+# spaces included, after tesht.Main.
+test_reap_restores_a_callers_values_exactly() {
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  echo 'test_a() { :; }' >$dir/a_test.bash
+  sed 's/^  //' >$dir/caller <<'  END'
+  source "$1" a_test.bash
+  IFS=$' \t\n'
+  export TMUX_TMPDIR='/tmp/two  spaces'
+  tesht.Main '' a_test.bash >/dev/null
+  printf 'tmuxdir=[%s]\n' "$TMUX_TMPDIR"
+  END
+
+  ## act
+  local gotLines rc
+  gotLines=$(cd $dir && "${TopLevelT[@]}" bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
+
+  ## assert
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$gotLines" 'tmuxdir=[/tmp/two  spaces]'
   END
 }

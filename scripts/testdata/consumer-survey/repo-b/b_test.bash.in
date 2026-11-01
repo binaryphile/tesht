@@ -5,3 +5,6 @@ test_turnsSkip() { [[ -z ${SURVEY_CANARY_NEW:-} ]] || tesht.Skip canary; }
 
 # test_alwaysRed fails under both, so it is never a difference.
 test_alwaysRed() { return 1; }
+
+# test_turnsFixed fails under the baseline tesht and passes under the new one.
+test_turnsFixed() { [[ -n ${SURVEY_CANARY_NEW:-} ]]; }
