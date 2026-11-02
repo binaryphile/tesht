@@ -222,10 +222,16 @@ granularity, or go, when any of these holds:
 - (d)'s median lies within the re-trace divergence of 10%;
 - fewer than 10 of the 40 commits select any sampled function.
 
-Decision: pending operator review (mechanical reading: inconclusive: era bootstrap
-interval straddles 70%, era excluded share 23.6%, 9 of 40 commits select any sampled
-function). On the point estimates alone the rule reads `stop`: neither suite reaches
-70%.
+Decision: **stop**, by the operator on 2026-11-02. The mechanical reading was
+inconclusive (era bootstrap interval straddles 70%, era excluded share 23.6%, 9 of 40
+commits select any sampled function), and on the point estimates the rule reads
+`stop`: neither suite reaches 70%. Cascadia's upper bounds (47.2% function-weighted,
+67.8% file-weighted) stay under 70%, so a wider era sample could not change the
+outcome. Most uncacheable functions are disqualified by process-inspection and runtime
+start-up reads of `/proc` and `/sys`, and by connects to servers the tests start
+themselves; a future attempt would need a key that treats such reads as stable, and it
+would still have to clear 70% with start-up probes ignored (63.6% era, 46.4% cascadia
+here). No per-function cache is built.
 
 ### Sample and run
 
