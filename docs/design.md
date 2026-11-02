@@ -1,8 +1,9 @@
 # tesht design
 
 How tesht keeps the promises in [use-cases.md](use-cases.md). This document covers the
-run directory and marker, the exit reaper (UC-3) and the consumer survey (UC-4). Test
-authoring is in [tesht.md](tesht.md).
+run directory and marker, the exit reaper (UC-3) and the consumer survey (UC-4), and
+records the Stage C0 feasibility result for a per-test-function cache. Test authoring is
+in [tesht.md](tesht.md).
 
 ## Run directory and marker
 
@@ -199,3 +200,172 @@ new tesht is a wrapper that sets `SURVEY_CANARY_NEW=1`, under which one fixture 
 turns red, one turns a pass into a skip, one fails only on its first run, and one that
 fails under the baseline passes. The canary must print `new_reds=1`, `verdict_changes=1`,
 `fixed=1` and `flaky=1`.
+
+## Stage C0 result
+
+Stage C0 measured, before any cache code exists, whether a result cache keyed per test
+function could pay off on two consumer suites: era's `bin` tests and cascadia's `bin`
+tests. Both repositories are private, so this section carries aggregates only. The
+harness is in `scripts/c0-spike/` (its README has the reproduction command). Measured
+2026-11-01 and 2026-11-02 with tesht 0.17.
+
+**The go rule.** Build the per-function cache only if (a)+(b), the lenient cacheable
+share, is at least 70% on each suite, and (d), the median per-commit selected share
+over the last 40 era commits, is at most 10%. Otherwise stop. The result goes to the
+operator as `inconclusive`, with options to widen the sample, stop, re-scope to file
+granularity, or go, when any of these holds:
+
+- a suite's file-level bootstrap 90% interval straddles 70%;
+- the lenient share reaches 70% but the static-resolution share or the strict share
+  does not;
+- a suite's excluded (failing or skipped) functions exceed 20% of its functions;
+- (d)'s median lies within the re-trace divergence of 10%;
+- fewer than 10 of the 40 commits select any sampled function.
+
+Decision: pending operator review (mechanical reading: inconclusive: era bootstrap
+interval straddles 70%, era excluded share 23.6%, 9 of 40 commits select any sampled
+function). On the point estimates alone the rule reads `stop`: neither suite reaches
+70%.
+
+### Sample and run
+
+- **Sample.** 10 files per suite, drawn with
+  `shuf -n 10 --random-source=<(yes c0-3202dd84)` over the sorted `bin/*_test.bash`
+  list (66 files in era, 33 in cascadia). Each test function in a sampled file is one
+  unit. Both suites were cloned (`--no-hardlinks`) at their local `main` heads.
+- **Trace.** Each file ran once under the current tesht inside
+  `strace -f --seccomp-bpf` (file, process and network syscalls), with xtrace exported
+  to every bash through the environment. Syscalls and calls were attributed to a test
+  by process ancestry from its test subshell.
+- **Substitutions.** One per suite: a file that hit the 10-minute limit was replaced by
+  the next file in the seeded order.
+- **Budget.** 3,809 s of traced time against the 7,200 s allowance: era 1,173 s,
+  cascadia 2,039 s, the two re-traces 597 s. The two files that reached the 600 s limit were the ones
+replaced.
+
+| | era | cascadia |
+|---|---|---|
+| Test functions | 144 | 259 |
+| Passing under trace | 110 | 220 |
+| Failing under trace (excluded) | 34 (23.6%) | 39 (15.1%) |
+| Skipped | 0 | 0 |
+
+All 73 functions that failed under trace passed when re-run untraced with `--run` on
+the same clones. Tracing itself caused the failures (the cause per function was not
+examined), so they say nothing about the suites. The plan excludes them
+from the denominators all the same, and the era exclusion share is one of the
+inconclusive triggers. Counting them as passing, classified from their traced inputs,
+moves the lenient share to 50.7% (era) and 33.2% (cascadia).
+
+### (a) Closure resolution
+
+The share of passing functions whose reachable function set can be found by static
+analysis of `declare -f` text, and the share once the calls observed by xtrace are
+added:
+
+| | era | cascadia |
+|---|---|---|
+| Static | 62.7% (69/110) | 28.6% (63/220) |
+| Observed | 100% (110/110) | 100% (220/220) |
+
+Static resolution fails on calls through expansions in command position, dispatchers
+given an expansion, `eval` of an expansion, `FUNCNAME` and function listings. Every
+traced function had complete xtrace coverage, so the observed closure resolved
+everything; a key that relies on it inherits the trace's coverage.
+
+### (b) Cacheable share
+
+A passing function is uncacheable when its process tree reads, stats or executes
+anything under `/proc` (other than its own pids), `/sys`, `/run` or `/tmp` outside the
+run directory and paths it created first, connects to anything but a Unix socket inside
+those, or its closure names a clock or random variable or calls `tesht.RealEnv`.
+
+| | era | cascadia |
+|---|---|---|
+| Lenient, function-weighted | 47.3% (52/110) | 31.8% (70/220) |
+| 90% interval | 37.1% - 76.5% | 20.6% - 47.2% |
+| Lenient, file-weighted | 47.1% | 47.1% |
+| 90% interval | 22.4% - 72.9% | 28.2% - 67.8% |
+| Static resolution instead of observed | 30.0% (33/110), file 44.2% | 14.5% (32/220), file 27.2% |
+| Strict, the tests' own calls | 36.4% (40/110), file 40.6% | 25.0% (55/220), file 34.8% |
+| Strict, any caller | 5.5% (6/110), file 11.3% | 0% (0/220), file 0% |
+| Library-init reads ignored | 63.6% (70/110), file 69.7% | 46.4% (102/220), file 61.2% |
+
+Intervals come from a file-level bootstrap: files resampled with replacement, 1,000
+draws, fixed seed. Per-file lenient shares, sorted: era
+0, 0, 0, 0, 41, 83, 100, 100, 100% (nine files with a passing function); cascadia
+0, 0, 7, 17, 41, 54, 60, 92, 100, 100%.
+
+Reasons among uncacheable passing functions (a function can have several): `/proc`
+reads 52 in era and 138 in cascadia, `/sys` 44 and 134, network connects 5 and 44,
+`/tmp` reads 12 and 12, `/run` 0 and 26, clock or random variables 5 and 1. Most `/proc`
+and `/sys` reads are process inspection and runtime start-up probes (cgroup, CPU count,
+SELinux). Ignoring the start-up probes, which are the same for every test on a host,
+still leaves both suites under 70%.
+
+**Strict share.** The strict share also counts an exec of `date`, `uuidgen`, `shuf` or
+`mktemp`, or a read of `/dev/urandom` or `/dev/random`, as uncacheable. The decision
+counts such functions as cacheable, as if the dependency were injected. Twelve era
+functions and fifteen cascadia functions are uncacheable only under the strict share.
+Every one of their hits is a `mktemp` (five call sites in all, each creating a fresh
+temporary file or directory); none is a clock or `/dev/urandom` read. "Any
+caller" also counts `mktemp` calls made by tesht itself (`tesht.MktempDir`), which every
+test using a temporary directory makes, so it is not a fair measure of the tests. Until
+those call sites are fixed, C1 must treat a traced exec of `date`, `uuidgen`, `shuf` or
+`mktemp`, or a read of `/dev/urandom` or `/dev/random`, as uncacheable.
+
+### (c) Cross-session key drift
+
+Not measured. The first snapshot (variable names and value hashes, tool paths and
+hashes) was taken in the measuring session. The second was to come from a headless
+session started in another project, but an operator-side guard on unapproved project
+instruction files blocked its shell call. (c) was never a decision input, so the C1
+allowlist corrections it would have produced remain open.
+
+### (d) History replay
+
+Era only, as approved. For each of the last 40 first-parent commits, a passing sampled
+function is selected if the commit changes a file its trace read or executed, a function
+in its closure, or the top level of a file its test file sources. HEAD traces stand in
+for each commit's inputs.
+
+| Per-commit share | Median | p75 | Max |
+|---|---|---|---|
+| Selected / passing (decision, n=110) | 0% | 0% | 64.5% |
+| Selected / cacheable (n=52) | 0% | 0% | 51.9% |
+| Run share: selected plus uncacheable / passing | 52.7% | 52.7% | 77.3% |
+| Files selected / files with a passing function (n=9) | 0% | 0% | 33.3% |
+| Files run / files with a passing function | 66.7% | 66.7% | 66.7% |
+
+The decision share leaves out functions that always run because they are uncacheable,
+so the real run share is the higher figure. 9 of the 40 commits select any sampled
+function: 7 select one or two functions, and 2 select 71 of 110. No commit touched a
+path absent at HEAD. No file needed the whole-file fallback.
+
+**Re-trace divergence: 0 points.** The two sampled files whose HEAD read sets intersect
+the most paths changed in the window were traced again at `HEAD~20`. Substituting
+either older trace changed no commit's selected share. In the older trace of the larger
+file, 30 more functions classify as uncacheable. That comes from the harness layout,
+not the suite: the older checkout was a linked worktree whose git metadata sits under
+the main clone, outside the checkout, in `/tmp`.
+
+Cascadia has no (d), so a `go` would leave its selection rate unvalidated for C1.
+
+### Harness deviations and caveats
+
+- xtrace goes to descriptor 199 instead of 9, since several tools under test take
+  `flock 9`. strace runs with `-q`, not `-qq`.
+- Each era file ran against its own fresh ephemeral server, as the suite's harness
+  expects. Connections to it count as uncacheable network connects.
+- Not counted as `/tmp` reads: paths inside the clone and the directories above it
+  (the clones lived under `/tmp`), and tesht's own per-test fail-flag sentinels.
+  tesht's own functions are opaque to the closure analysis.
+- One harness defect was found and fixed during the spike: the aggregator split its
+  tab-separated input on spaces, which miscounted functions with more than one
+  unresolvable site. A canary check now covers it, and every figure here comes from
+  the fixed version.
+- Canary: a fixture file and a fixture repository with known answers for every measure
+  pass all 40 checks. Run against deliberately wrong expectations, each measure
+  (closure, cacheability, strict, attribution, drift, replay, aggregation) fails once.
+- Ten files per suite is a small sample. The era interval is wide (37% - 77%) because
+  a single file carries two thirds of its passing functions.
