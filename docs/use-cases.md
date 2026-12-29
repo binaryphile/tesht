@@ -32,8 +32,80 @@ ran passed. Reference: [tesht.md](tesht.md).
 
 ## UC-2: Replay unchanged passing files from the cache
 
-Brief. With `--cache`, a file that passed in full is replayed instead of run while
-nothing in its key changed. Reference: [tesht.md](tesht.md) section "Result caching".
+- **Primary Actor:** Developer
+- **Goal:** After a change, files whose dependencies did not change are replayed from
+  their stored passing results, and files whose dependencies did change are run, so the
+  run is fast and every green can be trusted.
+- **Scope:** tesht
+- **Level:** User goal
+- **Secondary Actors:** the project's repository and the tools its tests use, which
+  supply the files and tools a test file depends on.
+- **Trigger:** The Developer runs tesht with caching on: asked for by name, or on by
+  default once the default-on rule below is met.
+- **Preconditions:** Each test file is inside a repository's work tree. A file's
+  dependencies are the test file, the sources it reads or loads, and anything its
+  author declares for it.
+- **Stakeholders:**
+  - Developer -- wants a cached pass to mean what a fresh pass would mean, and wants
+    runs after a commit to replay every file the commit did not affect.
+  - Test author -- wants to declare a dependency tesht cannot see (a tool, an
+    environment variable) and have it count.
+  - Maintainer -- wants evidence that caching is reliable before it becomes the
+    default, and a standing signal if it stops being so.
+- **Main Success Scenario:**
+  1. Developer runs tesht with caching on over a suite.
+  2. tesht determines, for each file, what the file depends on.
+  3. tesht replays each file that passed in full earlier with every dependency
+     unchanged since, marked as cached, and runs every other file.
+  4. tesht stores the results of each file that ran and passed in full.
+  5. tesht prints the result lines and tally as for a run without caching, and exits as
+     UC-1 states.
+- **Extensions:**
+  - 2a. A file is outside any repository work tree: tesht warns and runs the file
+    uncached. Rejoins at step 4 without storing it.
+  - 2b. A dependency changed since the stored pass, whether that is the test file, a
+    source it reads or loads, or a declared dependency: tesht treats the file as
+    changed. Rejoins at step 3 and runs it.
+  - 2c. Only unrelated files changed, including a commit that touched none of the
+    file's dependencies: tesht keeps the stored pass valid. Rejoins at step 3 and
+    replays it.
+  - 2d. The file depends on something tesht cannot see, such as a tool on the search
+    path or an environment variable, and the Test author declared it: tesht counts the
+    declared item as a dependency. Rejoins at step 3.
+  - 2e. The file depends on something tesht cannot see and nobody declared it: a change
+    there is not noticed, and a stored pass may replay though a fresh run would fail.
+    This is the known blind spot; the Developer turns caching off for such a file or
+    suite, or declares the dependency. Fails to meet the success guarantee for that
+    file until then.
+  - 3a. A file failed, or a file changed while it ran: tesht does not store its
+    results. Rejoins at step 5.
+  - 3b. The Developer asks for a run that must execute everything: tesht runs every
+    file and replays none. Rejoins at step 4.
+  - *a. Caching is not on and the default-on rule is not met: tesht runs every file as
+    UC-1 states and keeps nothing.
+- **Technology & Data Variations:** How dependencies are found and keyed, where results
+  are stored and which options select the behavior are in
+  [tesht.md](tesht.md) section "Result caching" and in design.md.
+- **Default-on rule:** Caching becomes the default only after reliability data shows it
+  is reliable: paired runs of the same tree, one cached and one uncached, with every
+  false green (a cached pass where the uncached run failed) recorded, and an adoption
+  threshold of clean pairs set in the design doc. Until then caching is opt-in. After
+  adoption, paired runs continue as a standing check, and a false green withdraws the
+  default until it is understood and fixed.
+- **Minimal Guarantee:** tesht never replays a pass for a file whose declared or
+  discovered dependencies changed: a stale green is the worst failure. Failures are
+  never stored and always shown as run. Results are private to the Developer.
+- **Success Guarantee:** A file is replayed exactly when none of its dependencies
+  changed since its stored pass, and run exactly when one did. Replayed files are
+  marked as cached. A commit that changes no dependency of a file does not cause that
+  file to re-run.
+- **Known gap (current behavior):** the stored pass is today keyed on the repository's
+  HEAD, index and working-tree state as a whole, so any commit makes every file miss and
+  nothing carries across commits (121 files re-ran after a merge in a dotfiles run on
+  2026-12-29). This amendment closes that gap; the mechanism is for the design doc to
+  settle.
+
+Reference: [tesht.md](tesht.md) section "Result caching".
 
 ## UC-3: Leave no tmux server behind after a test run
 
