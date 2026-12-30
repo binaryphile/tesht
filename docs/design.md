@@ -1,9 +1,9 @@
 # tesht design
 
 How tesht keeps the promises in [use-cases.md](use-cases.md). This document covers the
-run directory and marker, the exit reaper (UC-3) and the consumer survey (UC-4), and
-records the Stage C0 feasibility result for a per-test-function cache. Test authoring is
-in [tesht.md](tesht.md).
+run directory and marker, test environment isolation (UC-5), the exit reaper (UC-3) and
+the consumer survey (UC-4), and records the Stage C0 feasibility result for a
+per-test-function cache. Test authoring is in [tesht.md](tesht.md).
 
 ## Run directory and marker
 
@@ -51,6 +51,260 @@ process. Before returning, `tesht.Main` reaps and puts `TESHT_RUN_DIR`, `TESHT_R
 and `TMUX_TMPDIR` back as they were, so a second call starts a fresh run. Its EXIT
 trap stays installed, ahead of the caller's own trap commands, and does nothing once
 the run is reaped; it is installed only once per shell.
+
+## Test environment isolation (UC-5)
+
+A test must not inherit the developer's git identity, signing setup or ssh agent. tesht
+applies the isolation for every run, top-level or nested, serial, `-j` or `-p`.
+
+### Escape hatch
+
+`TESHT_NO_ISOLATE=1` in the caller's environment turns the isolation off for the whole run.
+`tesht.Main` then:
+
+- skips `tesht.isolateEnv` and the per-test config write;
+- sets `RealEnvSavedT=noisolate`, so `tesht.RealEnv` returns 0 and changes nothing (the
+  test already sees the caller's environment, and a suite that adapted with
+  `tesht.RealEnv` stays green under the escape);
+- prints one stderr line per run,
+  `tesht: TESHT_NO_ISOLATE=1: tests see your git identity, signing and ssh agent`;
+- makes `tesht.runFile` run every file uncached. It neither replays an entry stored by an
+  isolated run, whose verdict would not reflect this run's environment, nor stores one.
+
+It is for a suite still adapting and needs no code change in that suite. Cache entries
+from an earlier tesht are never served by a later one, since `tesht.cacheKey` hashes the
+tesht binary.
+
+### Run-level variables
+
+`tesht.Main` calls `tesht.isolateEnv` after it has started a run or found it is nested.
+The function is driven by one data list, `IsolatedVarsT`, which holds exactly the names the
+table below marks isolate. It exports `GIT_CONFIG_GLOBAL=/dev/null` (replaced per test,
+below), `GIT_CONFIG_NOSYSTEM=1` and `GIT_TERMINAL_PROMPT=0`, and unsets every other
+isolated name, plus every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` it finds by
+prefix-name expansion (`${!GIT_CONFIG_KEY_@}`, `${!GIT_CONFIG_VALUE_@}`; `compgen` is not
+available in every bash build).
+
+- Leaving the slots exported after unsetting `GIT_CONFIG_COUNT` would keep a token injected
+  that way (`http.extraheader`) in every test and child environment.
+- The identity and date variables outrank any config file: an inherited `GIT_AUTHOR_EMAIL`
+  beats the generated `user.email`, and an inherited `GIT_AUTHOR_DATE` fixes every
+  commit's date. `EMAIL` is git's last-resort address.
+- An inherited `GIT_TEMPLATE_DIR` copies a developer's hooks into every repository a test
+  inits, and the hook runs on an ordinary unsigned commit.
+
+The runner's own git calls (`tesht.cacheKey`) run after this, so they see no developer
+config either.
+
+### The git-environment table
+
+Source: every variable named in the man pages of git 2.56.1 (`man git` section ENVIRONMENT
+VARIABLES, plus every other git man page rendered and searched for `GIT_*`, `SSH_ASKPASS`,
+`EMAIL` and the proxy variables). Rule: isolate what supplies identity, dates, config,
+credentials, a credential prompt, hooks or templates, an external diff program, the
+repository a command acts on, or a repository format or behavior knob that is an
+environment form of config the generated config masks; pass through what only traces,
+selects git's own installation, tunes network transport, or picks an interactive editor or
+pager; out of scope is what git sets for its own children or servers, or what is not an
+environment input at all.
+
+| Class | Variables | Disposition | Reason |
+|---|---|---|---|
+| Config sources | `GIT_CONFIG_GLOBAL` | isolate: set per test | the generated config is the only global config a test sees |
+| Config sources | `GIT_CONFIG_NOSYSTEM` | isolate: set to 1 | no system config |
+| Config sources | `GIT_CONFIG_SYSTEM`, `GIT_CONFIG` | isolate | another system file; `GIT_CONFIG` is the default file of `git config`, so `git config --get user.email` would read the developer's file |
+| Config sources | `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` | isolate | command-level config outranks repo config and can carry a token |
+| Identity and dates | `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `GIT_COMMITTER_DATE`, `EMAIL` | isolate | the developer's identity, and fixed dates that change every commit a test makes |
+| Credentials and prompts | `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `SSH_ASKPASS` | isolate | the agent, and the programs git and ssh run to ask for a credential |
+| Credentials and prompts | `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CERT_PASSWORD_PROTECTED`, `GIT_PROXY_SSL_CERT`, `GIT_PROXY_SSL_KEY`, `GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED` | isolate | client certificates and keys, and the passphrase prompt for them |
+| Credentials and prompts | `GIT_TERMINAL_PROMPT` | isolate: set to 0 | a test fails at once rather than waiting on a terminal credential prompt |
+| Hooks, templates, programs | `GIT_TEMPLATE_DIR` | isolate | a template supplies hooks to every new repository |
+| Hooks, templates, programs | `GIT_EXTERNAL_DIFF`, `GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE` | isolate | a developer program run inside an ordinary `git diff`, changing its output; the environment form of `diff.external` |
+| Repository location | `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM` | isolate | a run started from a git hook hands these to tests, which then act on the outer repository; `tesht.git` already clears the same set for the cache key |
+| Format and behavior | `GIT_DEFAULT_HASH`, `GIT_DEFAULT_REF_FORMAT`, `GIT_REFERENCE_BACKEND`, `GIT_INDEX_VERSION` | isolate | the format of every repository a test makes; environment forms of `init.*` and `index.version` config |
+| Format and behavior | `GIT_ATTR_SOURCE`, `GIT_NO_REPLACE_OBJECTS`, `GIT_NOTES_REF`, `GIT_NOTES_DISPLAY_REF`, `GIT_NOTES_REWRITE_REF`, `GIT_NOTES_REWRITE_MODE` | isolate | change what a command reads; environment forms of attribute, replace-ref and notes config |
+| Format and behavior | `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`, `GIT_DIFF_OPTS`, `GIT_MERGE_VERBOSITY`, `GIT_MERGE_AUTOEDIT`, `GIT_ADVICE`, `GIT_PRINT_SHA1_ELLIPSIS`, `GIT_OPTIONAL_LOCKS`, `GIT_REF_PARANOIA`, `GIT_COMMIT_GRAPH_PARANOIA`, `GIT_NO_LAZY_FETCH`, `GIT_REFLOG_ACTION`, `GIT_ALLOW_PROTOCOL`, `GIT_PROTOCOL_FROM_USER` | isolate | change what a command matches, does or prints, so a test's result would depend on the developer's shell; the protocol allowlists are environment forms of `protocol.allow` and also decide local `file://` clones and submodules |
+| Tracing | `GIT_TRACE`, `GIT_TRACE2` and every `GIT_TRACE_*` and `GIT_TRACE2_*`, `GIT_TRACE_REDACT`, `GIT_FLUSH`, `GIT_PROGRESS_DELAY` | pass through | the developer's deliberate debugging, written only where the developer points it; progress shows only on a terminal |
+| Installation | `GIT_EXEC_PATH`, `PATH` | pass through | select git's own programs; unsetting can break a relocated git, and neither carries identity |
+| Transport | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT` | pass through | ssh transport, which UC-5 names under Not guaranteed |
+| Transport | `GIT_PROXY_COMMAND`, `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, `GIT_SSL_CIPHER_LIST`, `GIT_SSL_VERSION`, `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE`, `GIT_PROXY_SSL_CAINFO`, every `GIT_HTTP_*`, `GIT_USER_AGENT`, `GIT_CURL_FTP_NO_EPSV` | pass through | network reach, trust and tuning, no identity; a test that goes to the network is network and credential work behind `tesht.RealEnv` |
+| Editors and pager | `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_MAN_VIEWER`, `GIT_MERGETOOL_GUI`, `GIT_GUITOOL` | pass through | `EDITOR`, `VISUAL` and `PAGER` would remain anyway; git pages only to a terminal; a test that opens an editor sets its own (which wins) or is broken either way |
+| Not git's, unchanged | `HOME`, `TMUX`, `GNUPGHOME`, `XDG_CONFIG_HOME` | pass through | see Not changed below |
+| Set by git or a server | `GIT_DIFF_PATH_COUNTER`, `GIT_DIFF_PATH_TOTAL`, `GIT_PREFIX`, `GIT_PUSH_CERT*`, `GIT_PUSH_NONCE`, `GIT_PUSH_OPTION_*`, `GIT_EXT_SERVICE*`, `GIT_HTTP_EXPORT_ALL`, `GIT_PROJECT_ROOT`, `GIT_PROTOCOL`, `GIT_CVSSERVER_*`, `GIT_SVN_ID`, `GIT_SENDEMAIL_FILE_*`, `GIT_TRANSLOOP_DEBUG`, `GIT_COMMIT` | out of scope | git sets them for its own hooks, filters and helpers, or a server side reads them |
+| Not environment inputs | `GIT_AUTHOR_IDENT`, `GIT_COMMITTER_IDENT`, `GIT_DEFAULT_BRANCH`, `GIT_SHELL_PATH`, `GIT_ATTR_GLOBAL`, `GIT_ATTR_SYSTEM`, `GIT_TOKEN`, `GIT_BINDIR`, `GIT_URL`, `GIT_REDIRECT_STDIN`, `GIT_REDIRECT_STDOUT`, `GIT_REDIRECT_STDERR` | out of scope | `git var` output names; names in documentation examples or gitweb config; Windows-only handles |
+
+`IsolatedVarsT` is the exact names of the isolate rows, in table order. The two pattern
+entries, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, are
+`IsolatedPrefixesT=(GIT_CONFIG_KEY_ GIT_CONFIG_VALUE_)`, expanded by prefix-name
+expansion. A test in `tesht_test.bash` reads this table and checks that the isolate rows and
+the two lists hold the same entries, so the lists cannot drift from the table. The test
+takes the rows whose Disposition cell starts with `isolate` and every backquoted name in
+their Variables cell.
+
+### Per-test config
+
+`tesht.test` writes `$TESHT_RUN_DIR/<fail flag name>.gitconfig` with a `printf`
+redirection (no fork) inside the run's 0700 directory, which top-level runs make and
+nested runs and `-j` workers inherit. It keeps the caller's umask: a `umask` call would
+persist into every test body. A global git config can run programs (`core.fsmonitor`,
+`core.pager`, `core.sshCommand`, credential helpers), so unlike the touched sentinels its
+integrity matters, and it does not go in world-writable `/tmp`. When `TESHT_RUN_DIR` does
+not pass the nested-run test (a directory, not a symlink, owned by the user, mode 0700), as
+for a top-level run that could not make one, tesht falls back to
+`mktemp /tmp/tesht.gitconfig.XXXXXX` (exclusive create, mode 0600; one fork on this path
+only). The residual risk on the fallback path is that another process of the same user can
+write the file, which it could do to the developer's own config too.
+
+The test's subshell exports `GIT_CONFIG_GLOBAL` as that path before it evaluates the test
+source, and tesht removes the file with the other sentinels. The file holds:
+
+```text
+[user]
+name = Test
+email = test@example.com
+[commit]
+gpgsign = false
+[tag]
+gpgsign = false
+[core]
+excludesFile = /dev/null
+attributesFile = /dev/null
+[init]
+defaultBranch = main
+```
+
+The two `/dev/null` paths stop git's default XDG `ignore` and `attributes` files, which git
+reads whenever those keys are unset. A repo's own `.gitignore`, `.gitattributes` and local
+config still apply. Every test, including each `-j` worker's and each nested run's, has its
+own writable copy, so a `git config --global` write stays in that test. If the write fails,
+tesht reports the test FATAL with a one-line reason and skips its body: a failed write costs
+availability, loudly, and never runs a test without isolation.
+
+A test stays in control: anything the test or its file sets after the export wins, and so
+does repo-local config. A file's top-level code runs after the export too, because
+`tesht.test` evaluates the whole file text inside each test's subshell, so a file-wide pin
+such as `export GIT_CONFIG_GLOBAL=/dev/null` applies to every test of that file.
+
+### Saved values
+
+Before it changes anything, `tesht.isolateEnv` copies the value of each name in
+`IsolatedVarsT`, and of each `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` slot, that is
+exported (`${!name@a}` contains `x`) into a global associative array, `RealEnvT`, which is
+never exported, and sets `RealEnvSavedT=1`. It declares the array with
+`declare -gA RealEnvT=()`, since a bare `declare -A` inside a function is function-local,
+and tests each name with `[[ -v $name ]]` before reading `${!name@a}`, which aborts under
+`set -u` for an unset name. Nothing is written to disk and nothing new enters the
+environment. A variable that is set but not exported is never copied, since git and every
+child never saw it, so `tesht.RealEnv` cannot export it into a test child.
+
+Every test body can read the array, because tesht runs each test in a `( ... )` subshell of
+its own process, `-j` and `-p` workers are `( ... ) &` subshells of it, and under `--cache`
+`tesht.runFile` calls `tesht.testFile` in the same process with its output redirected. No
+child process sees it. A nested run is a separate tesht process that cannot see the outer
+array, so it copies its own caller's exported values, which are the outer test's: isolated,
+unless that test called `tesht.RealEnv` first. So a value such as the agent socket path, or
+a token carried in `GIT_CONFIG_PARAMETERS` or a `GIT_CONFIG_VALUE_<n>`, is in no test's or
+child's environment and on no disk, and a run killed with KILL leaves nothing behind. A test
+body can read the array, as it can read any tesht global; that is in-process code, the test
+author's own act.
+
+### tesht.RealEnv
+
+A test or subtest calls it to get the caller's exported values back.
+
+- Without `RealEnvSavedT` (called outside a tesht run) it fails the calling test: it logs
+  `tesht.RealEnv: no caller values were kept; call it from a test tesht runs`, marks the
+  fail flag and returns 1, so a test that asked for the real environment never continues
+  with the isolated one.
+- With `RealEnvSavedT=noisolate` it returns 0 and changes nothing.
+- Otherwise it unsets every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` present, then
+  for each name in `IsolatedVarsT` and each saved slot exports `${RealEnvT[NAME]}` when
+  `[[ -v RealEnvT[NAME] ]]` holds, and unsets the name when it does not, so no expansion of
+  an absent key aborts a test under `set -u`. It is plain assignment from the array: no
+  file, no `read`, no `eval`, so nothing returns a nonzero status under `set -e`.
+
+It acts only in the calling test's or subtest's shell.
+
+Under `--cache`, `tesht.runFile` appends `<work dir>/realenv` to an exported,
+colon-separated `TESHT_REALENV_FLAGS` (inheriting any outer value, restored after the
+file). `tesht.RealEnv` touches every path in the list, and `tesht.runFile` does not store an
+entry when its own path exists. So a nested run's `tesht.RealEnv` also marks every
+enclosing cached file.
+
+### Sourcing callers
+
+On entry `tesht.Main` records the isolated variables (the slot names found by prefix-name
+expansion included), `TESHT_REALENV_FLAGS` and `TESHT_NO_ISOLATE`, one restore line each:
+
+| On entry | Restore line |
+|---|---|
+| exported | `export NAME=<@Q value>` |
+| set, not exported | `export -n NAME; NAME=<@Q value>` |
+| unset | `unset NAME` |
+
+A plain assignment keeps an export attribute the isolation added, hence `export -n`. The
+run directory's own restore list exports every set variable, so this list does not reuse
+its form. Before returning, `tesht.Main` puts them back byte for byte, export attribute
+included, and unsets any slot that was not there on entry, for top-level and nested runs
+alike. It also keeps the previous `RealEnvT` and `RealEnvSavedT`: it records whether
+`RealEnvT` is declared at all (`declare -p RealEnvT` succeeds, which covers a declared but
+empty array), copies its keys and values into a local associative array with a key loop, and
+records `RealEnvSavedT` as set or unset. On return it unsets both, then re-declares
+`RealEnvT` with `declare -gA`, copies the keys back and reassigns `RealEnvSavedT`, each only
+if it existed. It does not `eval` the output of `declare -p`, which would re-declare the
+array function-local. So an in-process call (a test that sources tesht and calls
+`tesht.Main`) leaves the calling test's kept values as they were.
+
+### Trace and set -u rule
+
+Four units read or write the caller's values:
+
+1. `tesht.isolateEnv`: the copy into `RealEnvT`, the unsets and exports.
+2. `tesht.RealEnv`: the exports from `RealEnvT`.
+3. `tesht.Main`'s entry save and exit restore of the variables.
+4. `tesht.Main`'s backup and restore of `RealEnvT` and `RealEnvSavedT`.
+
+Each runs with xtrace off (`{ local xtrace_=$-; set +x; } 2>/dev/null` on entry, `set -x`
+again on leaving only when `xtrace_` held `x`), so neither `tesht -x` nor a sourcing
+caller's `set -x` traces a value. Each tests a name with `[[ -v $name ]]`, or a key with
+`[[ -v RealEnvT[$key] ]]`, before reading it, so a sourcing caller under `set -u` is safe.
+
+These touch the mechanism but carry no caller value and need no guard: `tesht.test` reads
+the `RealEnvSavedT` flag and writes only the Test identity; `tesht.runFile` reads the flag
+and handles only `TESHT_REALENV_FLAGS` paths; the `TESHT_NO_ISOLATE` warning prints no
+value; the run directory's restore list covers only its own variables; `tesht.cacheKey`
+runs after the isolation and reads no isolated name.
+
+### Cache key
+
+`tesht.git` adds `-c core.excludesFile=/dev/null -c core.attributesFile=/dev/null`, so
+neither the developer's global nor XDG ignore and attributes files reach the key. The
+untracked listing is then a superset of what any test's git ignores (a repo-local
+`core.excludesFile` can only hide more from a test), so extra files mean more misses, never
+a stale hit.
+
+### Escape classes
+
+These stay the test author's:
+
+- `env -i`;
+- a test that sets its own `GIT_CONFIG_GLOBAL`, or fakes `HOME` and expects git to read
+  `$HOME/.gitconfig`. The remedy is `export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`, which
+  reads that file and no XDG file. Unsetting `GIT_CONFIG_GLOBAL` is not the remedy:
+  wherever `XDG_CONFIG_HOME` is exported, git then reads the developer's XDG config, signing
+  included, and `--cache` cannot see it. A test that needs the developer's real config calls
+  `tesht.RealEnv`;
+- an agent-like socket a test finds without `SSH_AUTH_SOCK`, and ssh transport routed to an
+  `IdentityAgent` by the developer's ssh client config or by an inherited `GIT_SSH_COMMAND`
+  or `GIT_SSH`;
+- signing a test configures itself (a key, `-S`, a repo-local signer).
+
+### Not changed
+
+`TMUX`, `HOME` and `GNUPGHOME` stay: signing is off, so no gpg or ssh signer is reached
+through them. `GIT_SSH_COMMAND` and `GIT_SSH` drive ssh transport, not signing, and stay
+like the ssh client config, because tests drive ssh through their own fixtures.
+`XDG_CONFIG_HOME` stays too: a set `GIT_CONFIG_GLOBAL` already masks the XDG git config.
 
 ## Exit reaper
 
