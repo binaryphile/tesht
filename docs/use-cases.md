@@ -11,6 +11,9 @@ What tesht promises its users. How it keeps each promise is in
   (tmux servers, daemons) to keep working.
 - **Maintainer**: changes tesht itself and must know what a change does to every suite
   that runs it.
+- **Owner**: answers for a consumer suite, and may hold it where the Maintainer cannot see
+  it.
+- **Operator**: decides whether and when a change to tesht reaches its users.
 - **Host**: the other sessions and services on the same machine, including loadslot's
   slot pool (dotfiles UC-45) and the operator's own tmux server.
 
@@ -21,7 +24,7 @@ What tesht promises its users. How it keeps each promise is in
 | Developer | Run a suite and read its verdict | User goal | UC-1 |
 | Developer | Replay unchanged passing files from the cache | User goal | UC-2 |
 | Developer | Leave no tmux server behind after a test run | Subfunction | UC-3 |
-| Maintainer | Compare every consumer suite under two teshts | User goal | UC-4 |
+| Maintainer | Change tesht without breaking or silencing the suites that use it | Summary | UC-4 |
 | Developer | Run each test isolated from the developer's git identity, signing and ssh agent | Subfunction | UC-5 |
 
 ## UC-1: Run a suite and read its verdict
@@ -77,13 +80,12 @@ ran passed. Reference: [tesht.md](tesht.md).
     there is not noticed, and a stored pass may replay though a fresh run would fail.
     This is the known blind spot; the Developer turns caching off for such a file or
     suite, or declares the dependency. Fails to meet the success guarantee for that
-    file until then.
+    file until then. A test that escapes the isolation of UC-5 is one such file: it
+    reads git settings that caching cannot see.
   - 3a. A file failed, or a file changed while it ran: tesht does not store its
     results. Rejoins at step 5.
   - 3b. The Developer asks for a run that must execute everything: tesht runs every
     file and replays none. Rejoins at step 4.
-  - 3c. A test in the file asked for the real environment (UC-5 2a): tesht does not
-    store its results. Rejoins at step 5.
   - *a. Caching is not on and the default-on rule is not met: tesht runs every file as
     UC-1 states and keeps nothing.
 - **Technology & Data Variations:** How dependencies are found and keyed, where results
@@ -183,16 +185,73 @@ Reference: [tesht.md](tesht.md) section "Result caching".
 - **Success Guarantee:** No tmux server listening on a socket inside the run directory is
   still running, the run directory is gone, and the tally is the last line of the output.
 
-## UC-4: Compare every consumer suite under two teshts
+## UC-4: Change tesht without breaking or silencing the suites that use it
 
-Brief. Before a change to tesht reaches the live tree, the Maintainer runs
-`scripts/consumer-survey` once with the current tesht (the baseline) and once with the
-changed one. The survey runs every consumer repository's suite at a fixed commit in a
-detached worktree, one repository per loadslot admission, re-runs each difference once
-under each tesht, and reports the differences that reproduce: new reds and other verdict
-changes, plus the unreproduced ones as flaky. It records test names, verdicts and timings
-in a private file and never records test output. Mechanism: [design.md](design.md)
-section "Consumer survey".
+- **Primary Actor:** Maintainer
+- **Goal:** A change to tesht reaches its users with every difference it makes to a
+  consumer suite known and settled first, a test that stopped testing included.
+- **Scope:** tesht and the suites that run it
+- **Level:** Summary (it waits on the Owners' reports, which can take days)
+- **Secondary Actors:** the Owners; the Operator.
+- **Trigger:** The Maintainer has a change to tesht that is ready for review.
+- **Preconditions:** Every user runs one shared tesht, so a change reaches all of them at
+  once.
+- **Stakeholders:**
+  - Owner -- wants to learn of a break before the change reaches the suite, not after.
+  - Developer -- wants no signing or agent prompt from the comparison.
+  - Operator -- wants to be asked for a decision, and not left waiting.
+- **Main Success Scenario:**
+  1. Maintainer finishes every review that could still change the runner, then fixes the
+     exact version to compare.
+  2. Maintainer runs every consumer suite the Maintainer may see under the old and the new
+     version, at the same commit and with the same settings.
+  3. Maintainer settles each difference: a new failure, a new skip, a test that no longer
+     runs, or a failure whose text changed.
+  4. Maintainer settles each test that still passes but may no longer test anything.
+  5. Owners of the suites the Maintainer may not see do steps 2 to 4 with the same
+     version, and report both versions, the settings, and how they settled each difference
+     and each such test.
+  6. Maintainer releases the change to its users, with the Operator's approval.
+- **Extensions:**
+  - 1a. The runner changes after this step, for any reason:
+    1. Maintainer returns to step 1.
+  - 2a. A test already fails under the old version:
+    1. Maintainer compares the two failures, so an old failure does not hide a new one.
+       Resume at step 3.
+  - 3a. The runner is at fault:
+    1. Maintainer fixes the runner and returns to step 1.
+  - 3b. The test relied on the old behavior:
+    1. Maintainer or Owner fixes the test so that it passes under both versions, and lands
+       the fix before step 6.
+    2. Maintainer or Owner compares that suite again. Resume at step 3.
+  - 3c. The difference does not come back when the tests run again:
+    1. Maintainer records it as unsteady, and the change does not wait for it. Resume at
+       step 4.
+  - 4a. The test's result could depend on what changed:
+    1. Maintainer breaks, on purpose, the code the test guards, and sees the test fail.
+       Resume at step 5.
+    - 4a1. The test does not fail:
+      1. Maintainer handles the test as in 3b.
+  - 5a. An Owner reports a difference or a marked test that is not settled:
+    1. The change waits until the Owner reports it settled. Resume at step 5.
+  - 5b. No report arrives by the agreed date:
+    1. The change waits, and Maintainer asks the Operator for a new date or to drop it.
+    2. Operator sets a new date. Resume at step 5.
+    - 5b1. The Operator drops the change:
+      1. Maintainer withdraws it. Use case fails.
+  - 6a. A suite breaks after the change reached its users:
+    1. Maintainer or Owner fixes the test. Use case ends.
+    - 6a1. The runner is at fault, or too many suites break to fix one by one:
+      1. Maintainer withdraws the change for everyone, on the Operator's decision. Use case
+         fails.
+- **Minimal Guarantee:** The comparison blocks the usual paths to the Developer's signer
+  and agent; a test that goes another way is not stopped. What the comparison records of a
+  test's output or commands is closed to other users of the machine, and is deleted when
+  the change is closed.
+- **Success Guarantee:** When the change reaches its users, every known difference in every
+  consumer suite has been settled, and every Owner has reported.
+
+Mechanism: [design.md](design.md) section "Consumer survey".
 
 ## UC-5: Run each test isolated from the developer's git identity, signing and ssh agent
 
@@ -209,35 +268,22 @@ section "Consumer survey".
 - **Stakeholders:**
   - Developer -- wants no signing or agent prompt from a test run, and the real name and
     email never in a test repository.
-  - Test author -- wants a test that needs the real environment to say so in one call, and
-    wants tests that set their own identity, signing or agent to keep working.
-  - Host -- wants its agent and signer never reached by a test that did not ask.
+  - Test author -- wants every test to start from the same known git setup, and wants a
+    test that sets up its own identity, signing or agent to keep working.
+  - Host -- wants its agent and signer not reached through anything tesht hands a test.
 - **Main Success Scenario:**
   1. Developer runs tesht.
   2. tesht gives every test a test-only git configuration (identity
-     Test / test@example.com, signing off) and no ssh agent socket variable, and keeps the
-     caller's values aside.
+     Test / test@example.com, signing off) and no ssh agent socket variable.
   3. Tests commit and tag in their own repositories without reaching the signer or the
      agent.
   4. The run ends, and a caller that sourced tesht gets its own environment back.
 - **Extensions:**
-  - 1a. The Developer sets `TESHT_NO_ISOLATE=1` (a suite still adapting):
-    1. tesht warns once on stderr that tests see the developer's identity, signing and
-       agent, applies no isolation, treats a test's request for the real environment as
-       already met, and neither reads nor stores `--cache` entries for that run. Use case
-       ends.
-  - 2a. A test asks for the real environment:
-    1. That test alone gets the caller's exported values back. tesht does not store the
-       results of a file containing such a test (UC-2 3c).
-    - 2a1. The request is made where tesht kept no values (outside a tesht run, as in a
-      shell that sourced tesht without running tests through it): the request fails with
-      a one-line reason, and the test does not continue with the isolated environment.
   - 2b. A test sets its own identity, signing configuration or agent: its own settings
-    apply.
-  - 2c. A test runs tesht (a nested run): the nested run's tests are isolated too, and
-    asking for the real environment there yields that run's own caller's values. Those are
-    the isolated ones, unless the calling test asked for the real environment before it
-    started the nested run.
+    apply. A test that needs a particular git config, identity, signer or agent sets up its
+    own. tesht has no call or setting that gives a test the developer's.
+  - 2c. A test runs tesht (a nested run): the nested run's tests are isolated in the same
+    way.
   - 2d. A test writes git configuration at global scope: the write lands in that test's own
     test-only configuration and reaches neither another test nor the developer's
     configuration.
@@ -246,13 +292,12 @@ section "Consumer survey".
     FATAL with a one-line reason and does not run its body, so no test runs without
     isolation. No test exercises this extension; review covers it
     ([design.md](design.md) section "Test environment isolation").
-  - 3a. A test bypasses tesht's environment (`env -i`, its own `GIT_CONFIG_GLOBAL`, or a
-    faked `HOME` it expects git to read): it is outside the guarantee and the Test author's
-    to handle. The documented way to read a faked `HOME`'s configuration is to point
-    `GIT_CONFIG_GLOBAL` at it. A test that instead unsets `GIT_CONFIG_GLOBAL` also reads
-    the developer's XDG git configuration wherever `XDG_CONFIG_HOME` is exported, and a
-    cached result of that test may depend on that configuration.
-- **Minimal Guarantee:** No test that has not asked inherits from tesht's caller:
+  - 3a. A test goes around tesht's environment in one of the ways listed under Escapes: it
+    is outside the guarantee and the Test author's to handle. Faking `HOME` is not enough to
+    make git read the configuration there, because the test-only configuration takes its
+    place: the test points git at it with `export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`, or
+    at `/dev/null` when it expects no configuration at all.
+- **Minimal Guarantee:** No test inherits from tesht's caller:
 
   - the ssh agent socket variable;
   - the global or system git configuration;
@@ -268,16 +313,33 @@ section "Consumer survey".
   network transport (`GIT_SSH*`, `GIT_PROXY_COMMAND`, proxies, SSL trust), and interactive
   editors and pagers (`GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`). So a default
   commit or tag never reaches the developer's signer, and an agent lookup through
-  `SSH_AUTH_SOCK` never reaches the developer's agent. tesht never prints, logs or stores
-  the values it keeps aside: it keeps only the exported ones, in its own process memory,
-  where test bodies can read them and no child process, file or later run can.
-- **Not guaranteed** (the Test author's to handle): a test that configures signing itself
-  (a key, `-S`, a repo-local `gpg.ssh.program`), and ssh transport the developer configures
-  outside the agent variable: a host matching an ssh client configuration that names an
-  `IdentityAgent`, or an inherited `GIT_SSH_COMMAND` or `GIT_SSH` that names one. Such a
-  test reaches the developer's credentials only by its own act; that is network or
-  credential work and belongs behind a request for the real environment (2a).
-- **Success Guarantee:** Every commit that a test makes without asking for the real
-  environment, and without its own signing or identity settings, is unsigned with the
-  identity `Test <test@example.com>`, and a caller that sourced tesht has its environment
-  as it was before the run.
+  `SSH_AUTH_SOCK` never reaches the developer's agent. For a caller that sourced tesht,
+  tesht holds the caller's values in its own memory until the run ends. It never prints
+  them, writes them to a file, or puts them in the environment of a test or of anything a
+  test starts.
+- **Escapes** (each is the Test author's to handle; tesht claims no protection against any
+  of them):
+
+  - `env -i`, or a login or interactive shell a test starts, which reads the developer's
+    profile again;
+  - a test that sets its own `GIT_CONFIG_GLOBAL`, or unsets it, which brings back the
+    developer's XDG git configuration;
+  - a process started through a service that was already running, which has that service's
+    environment and not the test's: `systemd-run --user`, or a tmux server started before
+    the run;
+  - ssh transport: an ssh client configuration that names an `IdentityAgent`, or an
+    inherited `GIT_SSH_COMMAND` or `GIT_SSH`;
+  - an agent socket found without `SSH_AUTH_SOCK`;
+  - signing a test sets up itself: a key, `-S`, a repo-local `gpg.ssh.program`, or gpg
+    through `GNUPGHOME`;
+  - a direct call to a signer or a credential tool (`op-ssh-sign`, `op`, `ssh-keygen`), and
+    any credential file a tool reads under the real `HOME`;
+  - the variables passed through, above: tracing, `GIT_EXEC_PATH`, transport, editors and
+    pagers;
+  - reading the values tesht still holds: its own memory, from a test body, or the
+    environment the tesht process started with, through `/proc/<pid>/environ`, where
+    clearing a variable does not erase it.
+
+- **Success Guarantee:** Every commit that a test makes without its own signing or identity
+  settings is unsigned with the identity `Test <test@example.com>`, and a caller that
+  sourced tesht has its environment as it was before the run.
