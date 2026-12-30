@@ -109,10 +109,8 @@ the file could read has changed, replays them instead of running it, marked
 working directory, the file, its git repo's HEAD, index, tracked changes and
 untracked files, `-j`, `--run`, `TESHT_NO_SKIP` and `TESHT_CACHE_KEY`; the key
 is checked again after the run, so a file edited mid-run is not stored.
-Failures are never stored, nor is a file in which `tesht.RealEnv` ran. `-x`,
-`TESHT_NO_ISOLATE=1` and a cache path holding a `:` or a newline always run.
-Entries live, private to you, in `${XDG_CACHE_HOME:-~/.cache}/tesht/` and
-accumulate; delete it to start over.
+Failures are never stored, and `-x` always runs. Entries live, private to you,
+in `${XDG_CACHE_HOME:-~/.cache}/tesht/` and accumulate; delete it to start over.
 
 Caching is opt-in because the key cannot see what a test reads outside the
 repo's tracked and untracked files: ignored files (build outputs, `.env`), a
@@ -197,8 +195,6 @@ test_doThing() {
 - `tesht.ListOf arg...` -- join arguments with newlines into an IFS-serialized
   list string (handy for building multi-line case fields like `[want]`)
 - `tesht.StartHttpServer [port]` -- HTTP fixture for tests
-- `tesht.RealEnv` -- give the calling test the caller's git and agent
-  environment back (see "Git identity, signing and the ssh agent")
 
 ## Sourcing the script under test
 
@@ -253,24 +249,19 @@ Each test gets its own global git config (`Test <test@example.com>`, signing
 off, default branch `main`), no system config, no terminal credential prompt,
 no `SSH_AUTH_SOCK` and none of the caller's git variables that supply identity,
 config, credentials or behavior (tracing, transport, editor and pager variables
-pass through). Repo
-config and whatever the test sets still win, and `git config --global` writes
-stay in that test. A test that needs the caller's exported values calls
-`tesht.RealEnv`; `--cache` then does not store that file. `TESHT_NO_ISOLATE=1`
-turns isolation and caching off for a run, for a suite still adapting. Not
-covered: `env -i`, a test's own `GIT_CONFIG_GLOBAL` or faked `HOME`, ssh
-`IdentityAgent` routing by the ssh client config or `GIT_SSH_COMMAND` /
-`GIT_SSH`, and signing a test configures itself. Mechanism:
-[design.md](design.md) "Test environment isolation".
+pass through). This holds for every test, and nothing turns it off. A test that
+needs a git config, identity, signer or agent sets up its own: repo config and
+whatever the test sets win, and `git config --global` writes stay in that test.
+A test can still go around this, for example with `env -i`, a login shell,
+`systemd-run --user`, ssh's own config or a direct call to a signer; the full
+list is in [design.md](design.md) "Test environment isolation", "Escape classes".
 
 Since 0.18, suites that relied on the developer's global git config
 (`init.defaultBranch`, `core.hooksPath`, `user.*`, url rewrites) or on the
-agent may turn red: set what the test needs in its own repo, or call
-`tesht.RealEnv`. A test that fakes `HOME` and wants git to read it exports
-`GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`; it never unsets
-`GIT_CONFIG_GLOBAL`. In a nested run `tesht.RealEnv` gives that run's own
-caller's values, so a suite whose inner tests need the developer's environment
-calls it in the outer test first.
+agent may turn red: set what the test needs in its own repo or its own config
+file. A test that fakes `HOME` and wants git to read it exports
+`GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`, or `/dev/null` for no config at all; it
+never unsets `GIT_CONFIG_GLOBAL`, which brings the developer's back.
 
 ## Mid-body assertion failures
 

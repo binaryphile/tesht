@@ -207,7 +207,6 @@ test_WithMockedCommand() {
 - **`tesht.Skip reason`** - Skip the current test or subtest; reported as SKIP, counted on the result line, never PASS or FAIL
 - **`tesht.Softly`** - Run multiple assertions, continue on failure
 - **`tesht.Log message...`** - Print message from test
-- **`tesht.RealEnv`** - Give the calling test the caller's git and ssh agent environment back
 
 ### Utilities
 
