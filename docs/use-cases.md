@@ -322,6 +322,8 @@ Mechanism: [design.md](design.md) section "Consumer survey".
 
   - `env -i`, or a login or interactive shell a test starts, which reads the developer's
     profile again;
+  - an inherited `BASH_ENV`, whose file every bash script a test starts reads first, or a
+    developer's own stand-in for a command: an exported function, or a program on `PATH`;
   - a test that sets its own `GIT_CONFIG_GLOBAL`, or unsets it, which brings back the
     developer's XDG git configuration;
   - a process started through a service that was already running, which has that service's

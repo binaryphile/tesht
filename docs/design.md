@@ -70,7 +70,10 @@ table below marks isolate. It exports `GIT_CONFIG_GLOBAL=/dev/null` (replaced pe
 below), `GIT_CONFIG_NOSYSTEM=1` and `GIT_TERMINAL_PROMPT=0`, and unsets every other
 isolated name, plus every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` it finds by
 prefix-name expansion (`${!GIT_CONFIG_KEY_@}`, `${!GIT_CONFIG_VALUE_@}`; `compgen` is not
-available in every bash build).
+available in every bash build). Each name is unset until `declare -p` no longer finds it:
+where a sourcing caller's function has a local of that name, or puts an assignment in front
+of the `tesht.Main` call, one `unset` only uncovers the outer variable. A name the sourcing
+shell made readonly cannot be unset: bash says so on stderr, and that value stays.
 
 - Leaving the slots exported after unsetting `GIT_CONFIG_COUNT` would keep a token injected
   that way (`http.extraheader`) in every test and child environment.
@@ -195,7 +198,9 @@ A plain assignment keeps an export attribute the isolation added, hence `export 
 run directory's own restore list exports every set variable, so this list does not reuse
 its form. Before returning, `tesht.Main` puts them back byte for byte, export attribute
 included, and unsets any slot that was not there on entry, for top-level and nested runs
-alike.
+alike. One case is out of reach: when the caller is a function with a local of an isolated
+name, the function sees its value again, but as a global variable, which keeps that value
+after the function returns.
 
 The lines live in an array local to `tesht.Main` that is never exported and never written
 to disk, so a run killed with KILL leaves nothing behind. No child process inherits it. A
@@ -207,9 +212,10 @@ test's or child's environment.
 ### Trace and set -u rule
 
 Two units handle the caller's values: `tesht.saveEnv` and `tesht.restoreEnv`, which
-`tesht.Main` calls on entry and before it returns. Each runs with xtrace off
-(`{ local XTRACE_=$-; set +x; } 2>/dev/null` on entry, `set -x` again on leaving only when
-`XTRACE_` held `x`), so neither `tesht -x` nor a sourcing caller's `set -x` traces a value.
+`tesht.Main` calls on entry and before it returns. Each starts with
+`{ local -; set +xv; } 2>/dev/null`, and `local -` puts the caller's options back when it
+returns, so neither `tesht -x` nor a sourcing caller's `set -x` or `set -v` prints a value
+(under `set -v`, bash prints each line it evaluates, the restore lines among them).
 `tesht.saveEnv` tests a name with `[[ -v $NAME ]]` before reading it, so a sourcing caller
 under `set -u` is safe.
 
@@ -238,6 +244,7 @@ These stay the test author's. tesht claims no protection against any of them.
 | Escape | Mechanism |
 |---|---|
 | `env -i`, or a login or interactive shell a test starts | `env -i` drops tesht's exports, so git falls back to the files under `HOME`; the shell reads the developer's profile, which can export the agent socket and git settings again |
+| an inherited `BASH_ENV`, or an exported function or a program on `PATH` that stands in for a command (`git`) | tesht passes all three through: every bash script a test starts reads the file `BASH_ENV` names, which can export the agent socket or an identity again, and a stand-in for `git` can do anything the real one does |
 | a test's own `GIT_CONFIG_GLOBAL`, or unsetting it | the variable is what masks the other global files: set, git reads the file it names; unset, git reads `$HOME/.gitconfig` and the XDG config again, signing included |
 | a process started through a service already running (`systemd-run --user`, a tmux server older than the run) | the service, not the test, is the parent, so the process gets the service's environment, which may hold `SSH_AUTH_SOCK` |
 | ssh transport | ssh uses an `IdentityAgent` named in its client config whatever `SSH_AUTH_SOCK` holds; `GIT_SSH_COMMAND` and `GIT_SSH` pass through and can name one too |

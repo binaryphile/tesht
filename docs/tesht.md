@@ -261,7 +261,9 @@ Since 0.18, suites that relied on the developer's global git config
 agent may turn red: set what the test needs in its own repo or its own config
 file. A test that fakes `HOME` and wants git to read it exports
 `GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`, or `/dev/null` for no config at all; it
-never unsets `GIT_CONFIG_GLOBAL`, which brings the developer's back.
+never unsets `GIT_CONFIG_GLOBAL`, which brings the developer's back. Under
+`--cache`, files that only your global gitignore hides now count as untracked:
+an editor's swap file is a miss, and a nested repo hidden that way runs uncached.
 
 ## Mid-body assertion failures
 
