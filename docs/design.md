@@ -229,7 +229,9 @@ Under `--cache`, `tesht.runFile` appends `<work dir>/realenv` to an exported,
 colon-separated `TESHT_REALENV_FLAGS` (inheriting any outer value, restored after the
 file). `tesht.RealEnv` touches every path in the list, and `tesht.runFile` does not store an
 entry when its own path exists. So a nested run's `tesht.RealEnv` also marks every
-enclosing cached file.
+enclosing cached file. A path it cannot write fails the calling test. A cache path that
+holds a `:` would break the list, so such a run is uncached, as for a path holding a
+newline.
 
 ### Sourcing callers
 
@@ -261,8 +263,9 @@ Four units read or write the caller's values:
 
 1. `tesht.isolateEnv`: the copy into `RealEnvT`, the unsets and exports.
 2. `tesht.RealEnv`: the exports from `RealEnvT`.
-3. `tesht.Main`'s entry save and exit restore of the variables.
-4. `tesht.Main`'s backup and restore of `RealEnvT` and `RealEnvSavedT`.
+3. `tesht.saveEnv` and `tesht.restoreEnv`, which `tesht.Main` calls on entry and before it
+   returns, for the variables.
+4. The same two functions, for the backup and restore of `RealEnvT` and `RealEnvSavedT`.
 
 Each runs with xtrace off (`{ local xtrace_=$-; set +x; } 2>/dev/null` on entry, `set -x`
 again on leaving only when `xtrace_` held `x`), so neither `tesht -x` nor a sourcing
@@ -273,7 +276,8 @@ These touch the mechanism but carry no caller value and need no guard: `tesht.te
 the `RealEnvSavedT` flag and writes only the Test identity; `tesht.runFile` reads the flag
 and handles only `TESHT_REALENV_FLAGS` paths; the `TESHT_NO_ISOLATE` warning prints no
 value; the run directory's restore list covers only its own variables; `tesht.cacheKey`
-runs after the isolation and reads no isolated name.
+runs after the isolation and reads no isolated name. `IsolatedVarsT` holds names
+only, and `tesht.git` names the repository-location variables only to clear them.
 
 ### Cache key
 
