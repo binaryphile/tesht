@@ -195,6 +195,8 @@ test_doThing() {
 - `tesht.ListOf arg...` -- join arguments with newlines into an IFS-serialized
   list string (handy for building multi-line case fields like `[want]`)
 - `tesht.StartHttpServer [port]` -- HTTP fixture for tests
+- `tesht.RealEnv` -- give the calling test the caller's git and agent
+  environment back (see "Git identity, signing and the ssh agent")
 
 ## Sourcing the script under test
 
@@ -242,6 +244,29 @@ Each test runs inside `( ... )`. Variable changes, `cd`, `set -e`/`-u`/
 the test's subshell -- they cannot affect other tests or the runner.
 Filesystem state outside `tesht.MktempDir` is shared, so clean up explicitly
 when writing outside a temp dir.
+
+## Git identity, signing and the ssh agent
+
+Each test gets its own global git config (`Test <test@example.com>`, signing
+off, default branch `main`), no system config, no terminal credential prompt,
+no `SSH_AUTH_SOCK` and none of the caller's git environment variables. Repo
+config and whatever the test sets still win, and `git config --global` writes
+stay in that test. A test that needs the caller's exported values calls
+`tesht.RealEnv`; `--cache` then does not store that file. `TESHT_NO_ISOLATE=1`
+turns isolation and caching off for a run, for a suite still adapting. Not
+covered: `env -i`, a test's own `GIT_CONFIG_GLOBAL` or faked `HOME`, ssh
+`IdentityAgent` routing by the ssh client config or `GIT_SSH_COMMAND` /
+`GIT_SSH`, and signing a test configures itself. Mechanism:
+[design.md](design.md) "Test environment isolation".
+
+Since 0.18, suites that relied on the developer's global git config
+(`init.defaultBranch`, `core.hooksPath`, `user.*`, url rewrites) or on the
+agent may turn red: set what the test needs in its own repo, or call
+`tesht.RealEnv`. A test that fakes `HOME` and wants git to read it exports
+`GIT_CONFIG_GLOBAL="$HOME/.gitconfig"`; it never unsets
+`GIT_CONFIG_GLOBAL`. In a nested run `tesht.RealEnv` gives that run's own
+caller's values, so a suite whose inner tests need the developer's environment
+calls it in the outer test first.
 
 ## Mid-body assertion failures
 
