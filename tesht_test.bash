@@ -1474,6 +1474,10 @@ test_cli_cache_misses_when_an_input_changes() {
   local -A case8=([name]='-j value'             [change]=':' [runArgs]=$'-j\n2')
   local -A case10=([name]='tracked file edited, unstaged' [change]='echo x >>lib.txt')
   local -A case9=([name]='-x trace mode'        [change]=':' [runArgs]='-x')
+  local -A case12=([name]='untracked file only the XDG ignore hides' [change]='echo x >hidden.txt'
+    [setup]='mkdir -p ../xdg/git; echo hidden.txt >../xdg/git/ignore' [env]='XDG_CONFIG_HOME=../xdg')
+  local -A case13=([name]='tracked edit only the XDG attributes hide' [change]='sed -i "s/$/\r/" lib.txt'
+    [setup]='mkdir -p ../xdg/git; echo "* text" >../xdg/git/attributes' [env]='XDG_CONFIG_HOME=../xdg')
   local -A case11=([name]='untracked file mode' [change]='chmod -x tool.sh' [setup]='printf "#!/bin/sh\n" >tool.sh; chmod +x tool.sh')
 
   subtest() {
@@ -2676,7 +2680,8 @@ IsolatedLineT='global=per-test sock= email=unset key0=unset nosystem=1 prompt=0 
 # sets CallerT to the command words that run a command in it, top-level. Its git
 # config signs through a FAIL stub and names a real-looking identity; its
 # variables name an agent socket, a token, another identity, a hook template and
-# a decoy repository. The stubs record a call in $dir/signed, $dir/asked or
+# a decoy repository, and its XDG ignore and attributes files hide a file named
+# file and mark every path. The stubs record a call in $dir/signed, $dir/asked or
 # $dir/hookran. Nothing in it reaches the developer's own configuration.
 # Fixtures write to $dir/out, and $dir/tmp is TMPDIR.
 callerFixture() {
@@ -2689,7 +2694,10 @@ callerFixture() {
   echo 'ssh-ed25519 AAAAfixture' >$dir/key.pub
   printf '%s\n' '[user]' 'name = Real Person' 'email = real@example.org' "signingkey = $dir/key.pub" \
     '[commit]' 'gpgsign = true' '[gpg]' 'format = ssh' '[gpg "ssh"]' "program = $dir/signer" \
-    '[core]' "hooksPath = $dir/hooks" >$dir/user.gitconfig
+    '[core]' "hooksPath = $dir/hooks" '[init]' 'defaultBranch = trunk' >$dir/user.gitconfig
+  mkdir $dir/xdg/git
+  echo file >$dir/xdg/git/ignore
+  echo '* canary' >$dir/xdg/git/attributes
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --template= $dir/decoy
   CallerT=(
     "${TopLevelT[@]}"
@@ -2774,15 +2782,19 @@ test_run_isolates_git_and_agent() {
         echo nosystem=${GIT_CONFIG_NOSYSTEM-unset}
         echo format=$(git -C $d/r rev-parse --show-object-format)
         echo prompt=${GIT_TERMINAL_PROMPT-unset}
+        echo branch=$(git -C $d/r symbolic-ref --short HEAD)
+        echo attribute=$(git -C $d/r check-attr canary -- file)
       } >$Out/${TESHT_TEST_FILE##*/} 2>&1
       env >$Out/${TESHT_TEST_FILE##*/}.env
-      grep -rlF -e canary-5a1d -e canary-params-7c2e $TESHT_RUN_DIR $TMPDIR >$Out/${TESHT_TEST_FILE##*/}.files || :
+      # A -p worker's run directory is a subdirectory: search the whole run's.
+      grep -rlF -e canary-5a1d -e canary-params-7c2e -e /agent.sock ${TESHT_RUN_DIR%/w[0-9]*} $TMPDIR >$Out/${TESHT_TEST_FILE##*/}.files || :
     }
     END
     cp $dir/a_test.bash $dir/b_test.bash
     local oneLines wantLines=''
     oneLines=$(echoLines 'author=Test <test@example.com>' 'committer=Test <test@example.com>' \
-      sigs=0 year=current agent=unset xy=unset hooks=unset nosystem=1 format=sha1 prompt=0)
+      sigs=0 year=current agent=unset xy=unset hooks=unset nosystem=1 format=sha1 prompt=0 \
+      branch=main 'attribute=file: canary: unspecified')
     for file in ${fileList}; do wantLines+=$oneLines$NL; done
 
     ## act
@@ -2999,7 +3011,8 @@ test_repo_config_beats_the_test_identity() {
 }
 
 # test_nested_run_stays_isolated guards UC-5 2c: a nested run's tests are
-# isolated in the same way, and the test that ran it is still isolated afterwards.
+# isolated in the same way, from the outer test's own settings too, and the outer
+# test has those settings, and its isolation, back afterwards.
 test_nested_run_stays_isolated() {
   local -A case1=([name]='a tesht process'        [mode]=process)
   local -A case2=([name]='tesht.Main in the test' [mode]=inProcess)
@@ -3015,6 +3028,7 @@ test_nested_run_stays_isolated() {
     showFixture $dir/outer_test.bash
     sed 's/^    //' >>$dir/outer_test.bash <<'    END'
     test_outer() {
+      export GIT_AUTHOR_EMAIL=outer@example.org SSH_AUTH_SOCK=/outer-agent
       case $Mode in
         process ) $TeshtBin inner_test.bash >$Out/inner.log 2>&1;;
         inProcess ) tesht.Main '' inner_test.bash >$Out/inner.log 2>&1;;
@@ -3032,9 +3046,10 @@ test_nested_run_stays_isolated() {
     gotLines=$(cd $dir/out && cat inner outer 2>&1)
 
     ## assert
+    local outerLine=${IsolatedLineT/sock= email=unset/sock=set email=outer@example.org}
     tesht.Softly <<'    END'
       tesht.AssertRC $rc 0
-      tesht.AssertGot "$gotLines" "$IsolatedLineT$NL$IsolatedLineT"
+      tesht.AssertGot "$gotLines" "$IsolatedLineT$NL$outerLine"
     END
   }
 
@@ -3097,6 +3112,7 @@ test_Main_restores_a_sourcing_callers_git_environment() {
   local -A case2=([name]='unset'                  [mode]=unset   [want]=same)
   local -A case3=([name]='under set -x'           [mode]=traced  [want]=same)
   local -A case4=([name]='unset under set -u'     [mode]=nounset [want]=$'rc=0\nsame')
+  local -A case5=([name]='under set -v'           [mode]=verbose [want]=same)
 
   subtest() {
     local casename=$1
@@ -3117,12 +3133,12 @@ test_Main_restores_a_sourcing_callers_git_environment() {
     }
     for name in "${names[@]}"; do
       case $Mode in
-        set | traced ) export "$name=two  spaces of $name"$'\n'"-second line";;
+        set | traced | verbose ) export "$name=two  spaces of $name"$'\n'"-second line";;
         * ) unset "$name";;
       esac
     done
     case $Mode in
-      set | traced )
+      set | traced | verbose )
         export SSH_AUTH_SOCK=mark-sock GIT_CONFIG_VALUE_0=mark-canary
         export -n GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
         ;;
@@ -3131,9 +3147,10 @@ test_Main_restores_a_sourcing_callers_git_environment() {
     before=$(snapshot)
     [[ $Mode != nounset ]] || set -u
     [[ $Mode != traced ]] || set -x
+    [[ $Mode != verbose ]] || set -v
     tesht.Main '' a_test.bash >/dev/null
     rc=$?
-    set +x
+    set +xv
     after=$(snapshot)
     [[ $Mode != nounset ]] || echo rc=$rc
     [[ $before == "$after" ]] && echo same || diff <(echo "$before") <(echo "$after")
@@ -3151,7 +3168,45 @@ test_Main_restores_a_sourcing_callers_git_environment() {
       tesht.AssertRC $rc 0
       tesht.AssertGot "$gotLines" "$want"
       tesht.AssertGot "$traceLines" ''
-      [[ $mode != traced ]] || grep -q 'tesht\.Main' $dir/err || { tesht.Log 'the run was not traced'; return 1; }
+      [[ $mode != @(traced|verbose) ]] || grep -q 'tesht\.Main' $dir/err || { tesht.Log 'the run was not traced'; return 1; }
+    END
+  }
+
+  tesht.Run ${!case@}
+}
+
+# test_Main_isolates_under_a_callers_local_variables guards UC-5's minimal
+# guarantee for a shell that sources tesht and calls tesht.Main where an isolated
+# name is set in more than one scope: unsetting only the inner one would show the
+# test the outer one, the developer's own.
+test_Main_isolates_under_a_callers_local_variables() {
+  local -A case1=([name]='an exported local'       [call]='local -x SSH_AUTH_SOCK=/stub; tesht.Main "" a_test.bash')
+  local -A case2=([name]='a local with no value'   [call]='local SSH_AUTH_SOCK; tesht.Main "" a_test.bash')
+  local -A case3=([name]='locals two calls deep'   [call]='local -x SSH_AUTH_SOCK=/stub; inner() { local -x SSH_AUTH_SOCK=/stub2; tesht.Main "" a_test.bash; }; inner')
+  local -A case4=([name]='an assignment on the call' [call]='SSH_AUTH_SOCK=/stub tesht.Main "" a_test.bash')
+  local -A case5=([name]='a local config slot'     [call]='local -x GIT_CONFIG_VALUE_0=stub; tesht.Main "" a_test.bash')
+
+  subtest() {
+    local casename=$1
+    eval "$(tesht.Inherit $casename)"
+
+    ## arrange
+    local dir
+    tesht.MktempDir dir || return 128
+    echo 'test_env() { env | grep -E "^(SSH_AUTH_SOCK|GIT_CONFIG_VALUE_0)=" >$Out/got || echo none >$Out/got; }' >$dir/a_test.bash
+    echoLines 'source "$1" a_test.bash' "caller() { $call; }" caller >$dir/caller
+
+    ## act
+    local runLines rc
+    runLines=$(cd $dir && "${TopLevelT[@]}" Out=$dir SSH_AUTH_SOCK=/dev-agent GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x.y GIT_CONFIG_VALUE_0=dev-token \
+      bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
+
+    ## assert
+    local gotLines
+    gotLines=$(cat $dir/got)
+    tesht.Softly <<'    END'
+      tesht.AssertRC $rc 0
+      tesht.AssertGot "$gotLines" none
     END
   }
 

@@ -177,7 +177,7 @@ tesht.Main() {
 }
 
 # tesht.saveEnv and tesht.restoreEnv, and only they, handle the caller's isolated
-# values. Each runs with xtrace off, so no value reaches a trace
+# values. Each runs with set -x and set -v off, so no value is printed
 # (docs/design.md section "Test environment isolation").
 
 # tesht.saveEnv writes into the nameref `SAVED` one line per isolated variable
@@ -185,7 +185,7 @@ tesht.Main() {
 # is set before reading it, for a sourcing caller under set -u.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.saveEnv() {
-  { local XTRACE_=$-; set +x; } 2>/dev/null
+  { local -; set +xv; } 2>/dev/null  # local -: the caller's options come back on return
   local -n SAVED=$1
   local NAME
 
@@ -199,15 +199,13 @@ tesht.saveEnv() {
       SAVED+=( "export -n $NAME; $NAME=${!NAME@Q}" )  # a plain assignment would keep an added export
     fi
   done
-
-  [[ $XTRACE_ != *x* ]] || set -x
 }
 
 # tesht.restoreEnv puts back what tesht.saveEnv recorded and unsets any
 # command-level config slot that was not there then.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.restoreEnv() {
-  { local XTRACE_=$-; set +x; } 2>/dev/null
+  { local -; set +xv; } 2>/dev/null  # local -: the caller's options come back on return
   local -n SAVED=$1
   local LINE
 
@@ -215,16 +213,21 @@ tesht.restoreEnv() {
   for LINE in "${SAVED[@]}"; do
     eval "$LINE"
   done
-
-  [[ $XTRACE_ != *x* ]] || set -x
 }
 
 # tesht.isolateEnv keeps the caller's git identity, signing and ssh agent out of
 # the tests (UC-5): it clears every isolated variable and sets the three tesht
 # sets. tesht.test later points GIT_CONFIG_GLOBAL at each test's own config.
+# One unset clears one scope: where a sourcing caller's function has a local of
+# the same name, it uncovers the global one, so each name is unset until it is gone.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.isolateEnv() {
-  unset "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"
+  local NAME
+  for NAME in "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
+    while declare -p "$NAME" >/dev/null 2>&1; do
+      unset "$NAME" || break  # readonly
+    done
+  done
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 }
 
