@@ -2669,9 +2669,7 @@ test_reap_restores_a_callers_values_exactly() {
 
 ## test environment isolation (docs/use-cases.md UC-5)
 
-# What show (see showFixture) prints inside a test that has the caller's
-# environment, and inside one that is isolated from it.
-CallerLineT='global=caller sock=set email=real@example.org key0=x.y nosystem=unset prompt=1 user=real@example.org'
+# What show (see showFixture) prints inside an isolated test.
 IsolatedLineT='global=per-test sock= email=unset key0=unset nosystem=1 prompt=0 user=test@example.com'
 
 # callerFixture writes under `dir` a caller environment hostile to a test run and
@@ -2695,7 +2693,6 @@ callerFixture() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --template= $dir/decoy
   CallerT=(
     "${TopLevelT[@]}"
-    -u TESHT_NO_ISOLATE -u TESHT_REALENV_FLAGS
     -u GIT_CONFIG_NOSYSTEM -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_PARAMETERS
     -u GIT_SSH -u GIT_SSH_COMMAND -u SSH_ASKPASS
     HOME=$dir/home TMPDIR=$dir/tmp Out=$dir/out XDG_CONFIG_HOME=$dir/xdg
@@ -2743,7 +2740,8 @@ showFixture() {
 # test_run_isolates_git_and_agent guards UC-5 steps 2-3 and its minimal and
 # success guarantees: under a hostile caller environment a test commits unsigned
 # as Test <test@example.com> in its own repo, reaching no signer, hook, agent or
-# repository of the caller's.
+# repository of the caller's, and the caller's values are in no process it starts
+# and no file of the run.
 test_run_isolates_git_and_agent() {
   local -A case1=([name]='serial' [argList]='' [fileList]=a_test.bash)
   local -A case2=([name]='-j 2'   [argList]=$'-j\n2' [fileList]=a_test.bash)
@@ -2777,6 +2775,8 @@ test_run_isolates_git_and_agent() {
         echo format=$(git -C $d/r rev-parse --show-object-format)
         echo prompt=${GIT_TERMINAL_PROMPT-unset}
       } >$Out/${TESHT_TEST_FILE##*/} 2>&1
+      env >$Out/${TESHT_TEST_FILE##*/}.env
+      grep -rlF -e canary-5a1d -e canary-params-7c2e $TESHT_RUN_DIR $TMPDIR >$Out/${TESHT_TEST_FILE##*/}.files || :
     }
     END
     cp $dir/a_test.bash $dir/b_test.bash
@@ -2787,16 +2787,21 @@ test_run_isolates_git_and_agent() {
 
     ## act
     local gotLines rc runLines
-    runLines=$(cd $dir && "${CallerT[@]}" $TESHT_PATHT ${argList} ${fileList} 2>&1) && rc=$? || rc=$?
+    runLines=$(cd $dir && "${CallerT[@]}" env "GIT_CONFIG_PARAMETERS='p.q=canary-params-7c2e'" \
+      $TESHT_PATHT ${argList} ${fileList} 2>&1) && rc=$? || rc=$?
     gotLines=$(cd $dir/out && cat ${fileList} 2>&1)
 
     ## assert
-    local stubLines decoyLines
+    local childLines heldLines stubLines decoyLines
+    childLines=$(cd $dir/out && for file in ${fileList}; do grep -E 'agent\.sock|canary-|GIT_CONFIG_(KEY|VALUE)_' $file.env; done 2>&1)
+    heldLines=$(cd $dir/out && for file in ${fileList}; do cat $file.files; done 2>&1)
     stubLines=$(cd $dir && ls signed asked hookran 2>/dev/null)
     decoyLines="commits=$(git -C $dir/decoy rev-list --all --count) index=$([[ -e $dir/decoy/.git/index ]] && echo yes || echo no)"
     tesht.Softly <<'    END'
       tesht.AssertRC $rc 0
       tesht.AssertGot "$gotLines" "${wantLines%$NL}"
+      tesht.AssertGot "$childLines" ''
+      tesht.AssertGot "$heldLines" ''
       tesht.AssertGot "$stubLines" ''
       tesht.AssertGot "$decoyLines" 'commits=0 index=no'
     END
@@ -2888,92 +2893,6 @@ test_EMAIL_is_cleared() {
   END
 }
 
-# test_real_values_stay_out_of_test_environments guards UC-5's minimal guarantee
-# for the values tesht keeps: no child process and no file holds them, and
-# tesht.RealEnv (2a) gives them back to the calling test.
-test_real_values_stay_out_of_test_environments() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  callerFixture $dir
-  sed 's/^  //' >$dir/a_test.bash <<'  END'
-  test_values() {
-    env >$Out/env
-    grep -rlF -e canary-5a1d -e canary-params-7c2e $TESHT_RUN_DIR $TMPDIR >$Out/files || :
-    mkfifo $Out/go
-    bash -c 'read -r _ <"$1"; env >"$2"' _ $Out/go $Out/before &
-    tesht.RealEnv
-    echo >$Out/go
-    wait
-    {
-      [[ ${SSH_AUTH_SOCK-} == "${Out%/out}/agent.sock" ]] && echo sock=match || echo sock=mismatch
-      [[ ${GIT_CONFIG_PARAMETERS-} == "'p.q=canary-params-7c2e'" ]] && echo params=match || echo params=mismatch
-      [[ ${GIT_CONFIG_VALUE_0-} == canary-5a1d ]] && echo value=match || echo value=mismatch
-    } >$Out/restored
-  }
-  END
-
-  ## act
-  local runLines rc
-  runLines=$(cd $dir && "${CallerT[@]}" env "GIT_CONFIG_PARAMETERS='p.q=canary-params-7c2e'" \
-    $TESHT_PATHT a_test.bash 2>&1) && rc=$? || rc=$?
-
-  ## assert
-  local envLines beforeLines fileLines restoredLines
-  envLines=$(grep -E 'agent\.sock|canary-|GIT_CONFIG_(KEY|VALUE)_' $dir/out/env)
-  beforeLines=$(grep -E 'agent\.sock|canary-|GIT_CONFIG_(KEY|VALUE)_' $dir/out/before)
-  fileLines=$(cat $dir/out/files)
-  restoredLines=$(cat $dir/out/restored)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    [[ -s $dir/out/env && -s $dir/out/before ]] || { tesht.Log "no child environment was recorded: $runLines"; return 1; }
-    tesht.AssertGot "$envLines" ''
-    tesht.AssertGot "$beforeLines" ''
-    tesht.AssertGot "$fileLines" ''
-    tesht.AssertGot "$restoredLines" $'sock=match\nparams=match\nvalue=match'
-  END
-}
-
-# test_no_isolate_escape guards UC-5 1a: TESHT_NO_ISOLATE=1 warns once, leaves
-# the caller's values in place, lets tesht.RealEnv pass, and neither replays nor
-# stores --cache entries.
-test_no_isolate_escape() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  callerFixture $dir
-  sed 's/^  //' >$dir/a_test.bash <<'  END'
-  test_sees_the_caller() {
-    [[ ${SSH_AUTH_SOCK-} == "${Out%/out}/agent.sock" ]] && echo sock=match >$Out/got || echo sock=mismatch >$Out/got
-    echo email=${GIT_AUTHOR_EMAIL-unset} global=${GIT_CONFIG_GLOBAL##*/} prompt=${GIT_TERMINAL_PROMPT-unset} >>$Out/got
-    tesht.RealEnv
-    echo after=${GIT_AUTHOR_EMAIL-unset} >>$Out/got
-  }
-  END
-  cacheRepo $dir
-  local -a plain=( "${TopLevelT[@]}" -u TESHT_NO_ISOLATE -u TESHT_REALENV_FLAGS
-    GIT_CONFIG_GLOBAL=/dev/null XDG_CACHE_HOME=$dir/cache )
-  cachedCount() { (cd $dir/repo && "${plain[@]}" "$@" $TESHT_PATHT --cache a_test.bash 2>/dev/null) | grep -c -- '--- CACHED' || :; }
-
-  ## act
-  local runLines rc
-  runLines=$(cd $dir && "${CallerT[@]}" env TESHT_NO_ISOLATE=1 $TESHT_PATHT a_test.bash 2>$dir/err) && rc=$? || rc=$?
-  # an isolated run stores, two escaped runs neither replay nor store, an isolated run replays
-  local cachedLines
-  cachedLines="$(cachedCount) $(cachedCount env TESHT_NO_ISOLATE=1) $(cachedCount env TESHT_NO_ISOLATE=1) $(cachedCount) runs=$(runCount $dir)"
-
-  ## assert
-  local gotLines warnLines
-  gotLines=$(cat $dir/out/got)
-  warnLines=$(grep TESHT_NO_ISOLATE $dir/err)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    tesht.AssertGot "$gotLines" $'sock=match\nemail=real@example.org global=user.gitconfig prompt=1\nafter=real@example.org'
-    tesht.AssertGot "$warnLines" 'tesht: TESHT_NO_ISOLATE=1: tests see your git identity, signing and ssh agent'
-    tesht.AssertGot "$cachedLines" '0 0 0 1 runs=3'
-  END
-}
-
 # test_test_settings_win guards UC-5 2b: a setting a test or its file makes wins
 # over tesht's.
 test_test_settings_win() {
@@ -2995,6 +2914,13 @@ test_test_settings_win() {
     [command]='git -c user.email=flag@example.org var GIT_AUTHOR_IDENT | cut -d "<" -f 2 | cut -d ">" -f 1'
     [want]='flag@example.org'
   )
+  local -A case4=(
+    [name]='GIT_CONFIG_GLOBAL pointed at a fake HOME'
+    [topLine]=''
+    [command]='export HOME=$Out/home; mkdir $HOME; printf "%s\n" "[user]" "email = home@example.org" >$HOME/.gitconfig
+      export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"; git config --get user.email'
+    [want]='home@example.org'
+  )
 
   subtest() {
     local casename=$1
@@ -3008,7 +2934,7 @@ test_test_settings_win() {
 
     ## act
     local runLines rc
-    runLines=$(cd $dir && "${TopLevelT[@]}" -u TESHT_NO_ISOLATE -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
+    runLines=$(cd $dir && "${TopLevelT[@]}" -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
       -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u EMAIL \
       GIT_CONFIG_GLOBAL=$dir/caller.gitconfig GIT_CONFIG_NOSYSTEM=1 Out=$dir $TESHT_PATHT a_test.bash 2>&1) && rc=$? || rc=$?
 
@@ -3022,176 +2948,6 @@ test_test_settings_win() {
   }
 
   tesht.Run ${!case@}
-}
-
-# test_RealEnv_restores_the_callers_environment guards UC-5 2a: the calling test
-# gets the caller's exported values back, and the next test does not.
-test_RealEnv_restores_the_callers_environment() {
-  local -A case1=([name]='GIT_CONFIG_GLOBAL set'   [argList]='' [global]=set   [fileList]=a_test.bash)
-  local -A case2=([name]='GIT_CONFIG_GLOBAL unset' [argList]='' [global]=unset [fileList]=a_test.bash)
-  local -A case3=([name]='-j 2'        [argList]=$'-j\n2' [global]=set [fileList]=a_test.bash)
-  local -A case4=([name]='-p 2'        [argList]=$'-p\n2' [global]=set [fileList]=$'a_test.bash\nb_test.bash')
-  local -A case5=([name]='--cache'     [argList]=--cache [global]=set [fileList]=a_test.bash)
-  local -A case6=([name]='--cache -p 2' [argList]=$'--cache\n-p\n2' [global]=set [fileList]=$'a_test.bash\nb_test.bash')
-
-  subtest() {
-    local casename=$1
-    eval "$(tesht.Inherit $casename)"
-
-    ## arrange
-    local dir file
-    tesht.MktempDir dir || return 128
-    callerFixture $dir
-    mkdir -p $dir/fix $dir/home/.config
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --template= $dir/fix
-    showFixture $dir/fix/a_test.bash
-    sed 's/^    //' >>$dir/fix/a_test.bash <<'    END'
-    test_first() {
-      set -e
-      tesht.RealEnv
-      show >$Out/first-${TESHT_TEST_FILE##*/}
-    }
-    test_second() {
-      show >$Out/second-${TESHT_TEST_FILE##*/}
-    }
-    END
-    cp $dir/fix/a_test.bash $dir/fix/b_test.bash
-
-    local -a unsetWords=( -u GIT_CONFIG ) setWords=( XDG_CACHE_HOME=$dir/cache )  # env takes -u first
-    local restoredLine=$CallerLineT
-    [[ $global == set ]] || {
-      printf '%s\n' '[user]' 'email = home@example.org' >$dir/home/.gitconfig
-      unsetWords+=( -u GIT_CONFIG_GLOBAL )
-      setWords+=( XDG_CONFIG_HOME=$dir/home/.config )
-      restoredLine=${CallerLineT/global=caller/global=unset}
-      restoredLine=${restoredLine%user=*}user=home@example.org
-    }
-    local wantLines=''
-    for file in ${fileList}; do wantLines+=$restoredLine$NL$IsolatedLineT$NL; done
-
-    ## act
-    local runLines rc gotLines
-    runLines=$(cd $dir/fix && "${CallerT[@]}" env "${unsetWords[@]}" "${setWords[@]}" $TESHT_PATHT ${argList} ${fileList} 2>&1) && rc=$? || rc=$?
-    gotLines=$(cd $dir/out && for outName in ${fileList}; do cat first-$outName second-$outName 2>&1; done)
-
-    ## assert
-    tesht.Softly <<'    END'
-      tesht.AssertRC $rc 0
-      tesht.AssertGot "$gotLines" "${wantLines%$NL}"
-    END
-  }
-
-  tesht.Run ${!case@}
-}
-
-# test_RealEnv_restores_under_set_u guards UC-5 2a for a test under set -u whose
-# caller has no agent socket and no command-level config slots.
-test_RealEnv_restores_under_set_u() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  callerFixture $dir
-  sed 's/^  //' >$dir/a_test.bash <<'  END'
-  test_nounset() {
-    set -u
-    echo before=${GIT_AUTHOR_EMAIL-unset} >$Out/got
-    tesht.RealEnv
-    echo after=${GIT_AUTHOR_EMAIL-unset} sock=${SSH_AUTH_SOCK-unset} count=${GIT_CONFIG_COUNT-unset} >>$Out/got
-  }
-  END
-
-  ## act
-  local runLines rc
-  runLines=$(cd $dir && "${CallerT[@]}" env -u SSH_AUTH_SOCK -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
-    $TESHT_PATHT a_test.bash 2>&1) && rc=$? || rc=$?
-
-  ## assert
-  local gotLines
-  gotLines=$(cat $dir/out/got)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    tesht.AssertGot "$gotLines" $'before=unset\nafter=real@example.org sock=unset count=unset'
-  END
-}
-
-# test_RealEnv_is_not_traced guards UC-5's minimal guarantee under tesht -x:
-# neither the isolation nor tesht.RealEnv writes a kept value to the trace.
-test_RealEnv_is_not_traced() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  callerFixture $dir
-  sed 's/^  //' >$dir/a_test.bash <<'  END'
-  test_traced() {
-    env >$Out/before
-    tesht.RealEnv
-    env >$Out/after
-  }
-  END
-
-  ## act
-  local rc
-  (cd $dir && "${CallerT[@]}" $TESHT_PATHT -x a_test.bash >/dev/null 2>$dir/err) && rc=$? || rc=$?
-
-  ## assert
-  local beforeLines afterLines traceLines
-  beforeLines=$(grep -ohE 'agent\.sock|canary-5a1d' $dir/out/before | LC_ALL=C sort -u)
-  afterLines=$(grep -ohE 'agent\.sock|canary-5a1d' $dir/out/after | LC_ALL=C sort -u)
-  traceLines=$(grep -E 'agent\.sock|canary-5a1d' $dir/err)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    grep -q 'tesht\.RealEnv' $dir/err || { tesht.Log 'the run was not traced'; return 1; }
-    tesht.AssertGot "$beforeLines" ''
-    tesht.AssertGot "$afterLines" $'agent.sock\ncanary-5a1d'
-    tesht.AssertGot "$traceLines" ''
-  END
-}
-
-# test_RealEnv_exports_only_exported_values guards UC-5's minimal guarantee for a
-# sourcing caller: a variable it set but did not export never reaches a child.
-test_RealEnv_exports_only_exported_values() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  sed 's/^  //' >$dir/a_test.bash <<'  END'
-  test_child() {
-    child() { bash -c 'echo author=${GIT_AUTHOR_EMAIL-unset} committer=${GIT_COMMITTER_EMAIL-unset}'; }
-    child >$Out/got
-    tesht.RealEnv
-    child >>$Out/got
-  }
-  END
-  sed 's/^  //' >$dir/caller <<'  END'
-  source "$1" a_test.bash
-  export -n GIT_AUTHOR_EMAIL
-  GIT_AUTHOR_EMAIL=unexported@example.org
-  export GIT_COMMITTER_EMAIL=exported@example.org
-  tesht.Main '' a_test.bash >/dev/null
-  END
-
-  ## act
-  local runLines rc
-  runLines=$(cd $dir && "${TopLevelT[@]}" -u TESHT_NO_ISOLATE GIT_CONFIG_GLOBAL=/dev/null Out=$dir \
-    bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
-
-  ## assert
-  local gotLines
-  gotLines=$(cat $dir/got)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    tesht.AssertGot "$gotLines" $'author=unset committer=unset\nauthor=unset committer=exported@example.org'
-  END
-}
-
-# test_RealEnv_outside_a_run_fails guards UC-5 2a1: where tesht kept no values
-# the request fails with a one-line reason.
-test_RealEnv_outside_a_run_fails() {
-  ## act
-  local gotLines
-  gotLines=$(env -u TESHT_FAIL_FLAG bash -c 'source "$1" "$1"; tesht.RealEnv; echo rc=$?' _ $TESHT_PATHT 2>&1)
-
-  ## assert
-  tesht.AssertGot "$gotLines" "$NL${NL}tesht.RealEnv: no caller values were kept; call it from a test tesht runs${NL}rc=1"
 }
 
 # test_repo_config_beats_the_test_identity guards UC-5 2b: a repo's own identity
@@ -3227,7 +2983,7 @@ test_repo_config_beats_the_test_identity() {
 
   ## act
   local runLines rc
-  runLines=$(cd $dir && "${TopLevelT[@]}" -u TESHT_NO_ISOLATE -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
+  runLines=$(cd $dir && "${TopLevelT[@]}" -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
     -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 Out=$dir $TESHT_PATHT a_test.bash 2>&1) && rc=$? || rc=$?
 
@@ -3243,12 +2999,10 @@ test_repo_config_beats_the_test_identity() {
 }
 
 # test_nested_run_stays_isolated guards UC-5 2c: a nested run's tests are
-# isolated, and tesht.RealEnv there gives that run's own caller's values.
+# isolated in the same way, and the test that ran it is still isolated afterwards.
 test_nested_run_stays_isolated() {
-  local -A case1=([name]='without RealEnv' [mode]=nested   [after]=$IsolatedLineT [outer]='')
-  local -A case2=([name]='after RealEnv'   [mode]=restored [after]=$CallerLineT   [outer]='')
-  local -A case3=([name]='tesht.Main in the test keeps its kept values'
-    [mode]=inProcess [after]=$IsolatedLineT [outer]=$CallerLineT)
+  local -A case1=([name]='a tesht process'        [mode]=process)
+  local -A case2=([name]='tesht.Main in the test' [mode]=inProcess)
 
   subtest() {
     local casename=$1
@@ -3262,37 +3016,25 @@ test_nested_run_stays_isolated() {
     sed 's/^    //' >>$dir/outer_test.bash <<'    END'
     test_outer() {
       case $Mode in
-        nested ) $TeshtBin inner_test.bash >$Out/inner.log 2>&1;;
-        restored ) tesht.RealEnv; $TeshtBin inner_test.bash >$Out/inner.log 2>&1;;
-        inProcess )
-          tesht.Main '' inner_test.bash >$Out/inner.log 2>&1
-          tesht.RealEnv
-          show >$Out/outer
-          ;;
+        process ) $TeshtBin inner_test.bash >$Out/inner.log 2>&1;;
+        inProcess ) tesht.Main '' inner_test.bash >$Out/inner.log 2>&1;;
       esac
+      show >$Out/outer
     }
     END
     showFixture $dir/inner_test.bash
-    sed 's/^    //' >>$dir/inner_test.bash <<'    END'
-    test_inner() {
-      show >$Out/before
-      tesht.RealEnv
-      show >$Out/after
-    }
-    END
-    local wantLines=$IsolatedLineT$NL$after
-    [[ -z $outer ]] || wantLines+=$NL$outer
+    echo 'test_inner() { show >$Out/inner; }' >>$dir/inner_test.bash
 
     ## act
     local runLines rc gotLines
     runLines=$(cd $dir && "${CallerT[@]}" env -u GIT_CONFIG Mode=$mode TeshtBin=$TESHT_PATHT \
       $TESHT_PATHT outer_test.bash 2>&1) && rc=$? || rc=$?
-    gotLines=$(cd $dir/out && cat before after $([[ -z $outer ]] || echo outer) 2>&1)
+    gotLines=$(cd $dir/out && cat inner outer 2>&1)
 
     ## assert
     tesht.Softly <<'    END'
       tesht.AssertRC $rc 0
-      tesht.AssertGot "$gotLines" "$wantLines"
+      tesht.AssertGot "$gotLines" "$IsolatedLineT$NL$IsolatedLineT"
     END
   }
 
@@ -3366,7 +3108,7 @@ test_Main_restores_a_sourcing_callers_git_environment() {
     echo 'test_a() { :; }' >$dir/a_test.bash
     sed 's/^    //' >$dir/caller <<'    END'
     source "$1" a_test.bash
-    names=( $2 GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 TESHT_REALENV_FLAGS TESHT_NO_ISOLATE )
+    names=( $2 GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 )
     snapshot() {
       local name
       for name in "${names[@]}"; do
@@ -3414,122 +3156,6 @@ test_Main_restores_a_sourcing_callers_git_environment() {
   }
 
   tesht.Run ${!case@}
-}
-
-# test_Main_restores_a_sourcing_callers_kept_values guards UC-5 step 4 for an
-# in-process run: RealEnvT and RealEnvSavedT are as before after tesht.Main.
-test_Main_restores_a_sourcing_callers_kept_values() {
-  local -A case1=([name]='never set'      [state]=unset)
-  local -A case2=([name]='declared empty' [state]=empty)
-  local -A case3=([name]='holding values' [state]=values)
-
-  subtest() {
-    local casename=$1
-    eval "$(tesht.Inherit $casename)"
-
-    ## arrange
-    local dir
-    tesht.MktempDir dir || return 128
-    echo 'test_a() { :; }' >$dir/a_test.bash
-    sed 's/^    //' >$dir/caller <<'    END'
-    source "$1" a_test.bash
-    unset RealEnvT RealEnvSavedT
-    case $State in
-      empty ) declare -A RealEnvT=();;
-      values )
-        declare -A RealEnvT=( [a]=$'-n\nsecond line' [-b]=x )
-        RealEnvSavedT=noisolate
-        ;;
-    esac
-    snapshot() {
-      declare -p RealEnvT 2>/dev/null || echo 'unset RealEnvT'
-      echo saved=${RealEnvSavedT-unset}
-    }
-    before=$(snapshot)
-    tesht.Main '' a_test.bash >/dev/null
-    after=$(snapshot)
-    [[ $before == "$after" ]] && echo same || diff <(echo "$before") <(echo "$after")
-    END
-
-    ## act
-    local gotLines rc
-    gotLines=$(cd $dir && "${TopLevelT[@]}" -u TESHT_NO_ISOLATE State=$state bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
-
-    ## assert
-    tesht.Softly <<'    END'
-      tesht.AssertRC $rc 0
-      tesht.AssertGot "$gotLines" 'same'
-    END
-  }
-
-  tesht.Run ${!case@}
-}
-
-# test_cli_cache_never_stores_a_RealEnv_file guards UC-2 3c: a file in which a
-# test asked for the real environment is run again, directly or through a nested
-# run, while another file replays.
-test_cli_cache_never_stores_a_RealEnv_file() {
-  local -A case1=([name]='a direct call' [file]=direct_test.bash)
-  local -A case2=([name]='a nested run'  [file]=outer_test.bash)
-  local -A case3=([name]='two calls under noclobber' [file]=noclobber_test.bash)
-
-  subtest() {
-    local casename=$1
-    eval "$(tesht.Inherit $casename)"
-
-    ## arrange
-    local dir
-    tesht.MktempDir dir || return 128
-    mkdir $dir/repo
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --template= $dir/repo
-    echo 'test_direct() { tesht.RealEnv; echo direct >>$Runs; }' >$dir/repo/direct_test.bash
-    echo 'test_inner() { tesht.RealEnv; echo inner >>$Runs; }' >$dir/repo/inner.bash
-    echo 'test_outer() { $TeshtBin --cache inner.bash >/dev/null || return 1; echo outer >>$Runs; }' >$dir/repo/outer_test.bash
-    printf '%s\n' 'set -o noclobber' 'test_one() { tesht.RealEnv; }' 'test_two() { tesht.RealEnv; }' >$dir/repo/noclobber_test.bash
-    echo 'test_control() { echo control >>$Runs; }' >$dir/repo/control_test.bash
-    local -a plain=( "${TopLevelT[@]}" -u TESHT_NO_ISOLATE -u TESHT_REALENV_FLAGS
-      GIT_CONFIG_GLOBAL=/dev/null XDG_CACHE_HOME=$dir/cache Runs=$dir/runs TeshtBin=$TESHT_PATHT )
-
-    ## act
-    local firstLines secondLines rc
-    firstLines=$(cd $dir/repo && "${plain[@]}" $TESHT_PATHT --cache $file control_test.bash 2>&1) || :
-    secondLines=$(cd $dir/repo && "${plain[@]}" $TESHT_PATHT --cache $file control_test.bash 2>&1) && rc=$? || rc=$?
-
-    ## assert
-    local cachedLines
-    cachedLines=$(grep -- '--- CACHED' <<<$secondLines)
-    tesht.Softly <<'    END'
-      tesht.AssertRC $rc 0
-      tesht.AssertGot "$cachedLines" $'--- CACHED\tcontrol_test.bash'
-    END
-  }
-
-  tesht.Run ${!case@}
-}
-
-# test_cli_cache_runs_uncached_under_an_unlistable_path guards UC-2 1: a cache
-# path that TESHT_REALENV_FLAGS cannot list (':' separates it) is not used, with a
-# warning, so a marked file is never stored.
-test_cli_cache_runs_uncached_under_an_unlistable_path() {
-  ## arrange
-  local dir
-  tesht.MktempDir dir || return 128
-  cacheRepo $dir
-
-  ## act
-  local firstLines secondLines rc
-  firstLines=$(cd $dir/repo && XDG_CACHE_HOME=$dir/a:b $TESHT_PATHT --cache a_test.bash 2>&1) || :
-  secondLines=$(cd $dir/repo && XDG_CACHE_HOME=$dir/a:b $TESHT_PATHT --cache a_test.bash 2>&1) && rc=$? || rc=$?
-
-  ## assert
-  local warnLines runs_
-  warnLines=$(grep -- '--cache:' <<<$secondLines)
-  runs_=$(runCount $dir)
-  tesht.Softly <<'  END'
-    tesht.AssertRC $rc 0
-    tesht.AssertGot "$warnLines" 'tesht: --cache: the cache path holds a newline or a colon; running uncached'
-    tesht.AssertGot $runs_ 2
-  END
 }
 
 # test_writeTestConfig_without_a_run_directory guards UC-5 2e's fallback: with no

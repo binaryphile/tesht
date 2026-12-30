@@ -69,9 +69,6 @@ Usage:
   Environment:
 
     TESHT_NO_SKIP=1     run tests that call tesht.Skip instead of skipping them
-    TESHT_NO_ISOLATE=1  let tests see your git identity, signing and ssh agent,
-                        uncached (by default a test sees them only after it
-                        calls tesht.RealEnv)
     TESHT_REAP_GRACE=S  seconds a tmux server gets after TERM before KILL
                         at the end of a run (default 2)
 
@@ -148,14 +145,8 @@ tesht.Main() {
 
   # Every run isolates its tests (UC-5); a sourcing caller gets back what it had.
   local -a restoreLines=()
-  local -A keptValues=()
-  tesht.saveEnv restoreLines keptValues
-  if [[ ${TESHT_NO_ISOLATE:-} == 1 ]]; then
-    RealEnvSavedT=noisolate  # tesht.RealEnv then has nothing to give back
-    echo 'tesht: TESHT_NO_ISOLATE=1: tests see your git identity, signing and ssh agent' >&2
-  else
-    tesht.isolateEnv
-  fi
+  tesht.saveEnv restoreLines
+  tesht.isolateEnv
 
   if (( fileJobs <= 1 || ${#filenames[@]} <= 1 )); then
     for filename in "${filenames[@]}"; do
@@ -166,7 +157,7 @@ tesht.Main() {
   fi
 
   (( ! ownsRun )) || tesht.endRun
-  tesht.restoreEnv restoreLines keptValues
+  tesht.restoreEnv restoreLines
 
   (( TestCountT > 0 || SkipCountT > 0 )) || failed=2
 
@@ -185,23 +176,21 @@ tesht.Main() {
   return $failed
 }
 
-# The four functions below, and only they, read or write the caller's isolated
-# values. Each runs with xtrace off, so no value reaches a trace, and tests that
-# a name is set before reading it, for a sourcing caller under set -u
+# tesht.saveEnv and tesht.restoreEnv, and only they, handle the caller's isolated
+# values. Each runs with xtrace off, so no value reaches a trace
 # (docs/design.md section "Test environment isolation").
 
-# tesht.saveEnv writes into the nameref `SAVED` one line per isolated variable,
-# TESHT_REALENV_FLAGS and TESHT_NO_ISOLATE that puts it back as it is now, export
-# attribute included, and into the nameref `KEPT` the current RealEnvT and
-# RealEnvSavedT, which an in-process run must not disturb.
+# tesht.saveEnv writes into the nameref `SAVED` one line per isolated variable
+# that puts it back as it is now, export attribute included. It tests that a name
+# is set before reading it, for a sourcing caller under set -u.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.saveEnv() {
   { local XTRACE_=$-; set +x; } 2>/dev/null
-  local -n SAVED=$1 KEPT=$2
-  local NAME KEY
+  local -n SAVED=$1
+  local NAME
 
   SAVED=()
-  for NAME in "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}" TESHT_REALENV_FLAGS TESHT_NO_ISOLATE; do
+  for NAME in "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
     if [[ ! -v $NAME ]]; then
       SAVED+=( "unset $NAME" )
     elif [[ ${!NAME@a} == *x* ]]; then
@@ -211,15 +200,6 @@ tesht.saveEnv() {
     fi
   done
 
-  KEPT=()
-  [[ ! -v RealEnvSavedT ]] || KEPT[saved]=$RealEnvSavedT
-  if declare -p RealEnvT >/dev/null 2>&1; then
-    KEPT[declared]=1
-    for KEY in "${!RealEnvT[@]}"; do
-      KEPT[value:$KEY]=${RealEnvT[$KEY]}
-    done
-  fi
-
   [[ $XTRACE_ != *x* ]] || set -x
 }
 
@@ -228,81 +208,24 @@ tesht.saveEnv() {
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.restoreEnv() {
   { local XTRACE_=$-; set +x; } 2>/dev/null
-  local -n SAVED=$1 KEPT=$2
-  local LINE KEY
+  local -n SAVED=$1
+  local LINE
 
   unset "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"
   for LINE in "${SAVED[@]}"; do
     eval "$LINE"
   done
 
-  unset RealEnvT RealEnvSavedT
-  if [[ -v KEPT[declared] ]]; then
-    declare -gA RealEnvT=()
-    for KEY in "${!KEPT[@]}"; do
-      [[ $KEY != value:* ]] || RealEnvT[${KEY#value:}]=${KEPT[$KEY]}
-    done
-  fi
-  [[ ! -v KEPT[saved] ]] || RealEnvSavedT=${KEPT[saved]}
-
   [[ $XTRACE_ != *x* ]] || set -x
 }
 
 # tesht.isolateEnv keeps the caller's git identity, signing and ssh agent out of
-# the tests (UC-5): it copies each exported isolated variable into RealEnvT, which
-# is never exported, so no child process or file holds it, then clears them all
-# and sets the three tesht sets. tesht.test later points GIT_CONFIG_GLOBAL at
-# each test's own config.
+# the tests (UC-5): it clears every isolated variable and sets the three tesht
+# sets. tesht.test later points GIT_CONFIG_GLOBAL at each test's own config.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.isolateEnv() {
-  { local xtrace_=$-; set +x; } 2>/dev/null
-  local name
-
-  declare -gA RealEnvT=()
-  for name in "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
-    # set but not exported: no child ever saw it, so it is not kept to be given back
-    [[ -v $name && ${!name@a} == *x* ]] && RealEnvT[$name]=${!name}
-  done
-  RealEnvSavedT=1
-
   unset "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
-
-  [[ $xtrace_ != *x* ]] || set -x
-}
-
-# tesht.RealEnv gives the calling test or subtest the git, ssh and agent
-# variables its run's caller exported, and unsets the isolated ones the caller
-# did not (docs/use-cases.md UC-5 2a). Under --cache it marks the file, whose
-# results are then not stored. Outside a tesht run it fails.
-# shellcheck disable=SC9003 # test-callable helper: runs under the calling test file's IFS, so it quotes defensively (library role)
-tesht.RealEnv() {
-  [[ -v RealEnvSavedT ]] || {
-    tesht.Log 'tesht.RealEnv: no caller values were kept; call it from a test tesht runs'
-    tesht.failFlag || :
-    return 1
-  }
-  [[ $RealEnvSavedT != noisolate ]] || return 0
-
-  # one path per enclosing cached file; a mark that cannot be written fails the test
-  local flag
-  local -a flags=()
-  IFS=: read -ra flags <<<"${TESHT_REALENV_FLAGS-}"
-  for flag in ${flags[@]+"${flags[@]}"}; do
-    : >>"$flag" || { tesht.failFlag || :; return 1; }
-  done
-
-  { local xtrace_=$-; set +x; } 2>/dev/null
-  local name
-  unset "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"
-  for name in "${IsolatedVarsT[@]}" "${!RealEnvT[@]}"; do
-    if [[ -v RealEnvT[$name] ]]; then
-      export "$name=${RealEnvT[$name]}"
-    else
-      unset "$name"
-    fi
-  done
-  [[ $xtrace_ != *x* ]] || set -x
 }
 
 # tesht.failFlag signals a mid-body assertion failure to the test runner
@@ -708,15 +631,13 @@ tesht.test() {
 
   # The test's own global git config (UC-5); without it the test does not run.
   local config_=''
-  if [[ ${RealEnvSavedT-} != noisolate ]]; then
-    tesht.writeTestConfig config_ "${failflag_##*/}" || {
-      echo "tesht: cannot write the git config for $testname, so it did not run" >&2
-      printf '\r--- %s\t%s\t%s\n' $FatalT 0ms $testname
-      TestCountT+=1
-      failed=1
-      return 128
-    }
-  fi
+  tesht.writeTestConfig config_ "${failflag_##*/}" || {
+    echo "tesht: cannot write the git config for $testname, so it did not run" >&2
+    printf '\r--- %s\t%s\t%s\n' $FatalT 0ms $testname
+    TestCountT+=1
+    failed=1
+    return 128
+  }
 
   export TESHT_FAIL_FLAG=$failflag_
   export TESHT_SKIP_FLAG=$failflag_.skip
@@ -725,7 +646,7 @@ tesht.test() {
   (
     TESHT_FAIL_FLAG_PID=$BASHPID
     TESHT_IN_SUBTEST=
-    [[ -z $config_ ]] || export GIT_CONFIG_GLOBAL=$config_  # before the file's own top-level code
+    export GIT_CONFIG_GLOBAL=$config_  # before the file's own top-level code
     eval "$testSource_"
 
     [[ $(declare -f $testname) == *tesht.Run* ]] && hasSubtests=1
@@ -1093,17 +1014,15 @@ tesht.childPids() {
 
 # tesht.runFile runs one file through tesht.testFile, or, under --cache, replays
 # a stored passing run of it when its cache key matches. A run is stored only when
-# it passed in full, no test of it called tesht.RealEnv, and the key is the same
-# after the run as before it (nothing it could read changed while it ran). An
-# entry is written into a temp dir inside
+# it passed in full and the key is the same after the run as before it (nothing
+# it could read changed while it ran). An entry is written into a temp dir inside
 # the cache dir, its counts last, and renamed into place, so a reader never sees a
 # partial entry; a reader that cannot read all of an entry runs the file instead.
 tesht.runFile() {
   local filename=$1 runRegexp_=$2
   local -i jobs=$3
-  # Without --cache, under -x (a replay would print untraced output) or without
-  # isolation (a stored verdict would not be this environment's), run the file.
-  (( CacheT )) && [[ $- != *x* && ${RealEnvSavedT-} != noisolate ]] || { tesht.testFile $filename "$runRegexp_" $jobs; return; }
+  # Without --cache, or under -x (a replay would print untraced output), run the file.
+  (( CacheT )) && [[ $- != *x* ]] || { tesht.testFile $filename "$runRegexp_" $jobs; return; }
 
   local key_
   key_=$(tesht.cacheKey $filename "$runRegexp_" $jobs)
@@ -1126,14 +1045,12 @@ tesht.runFile() {
     tesht.testFile $filename "$runRegexp_" $jobs
     return
   }
-  # tesht.RealEnv marks this path, here or in a run nested in one of the tests
-  local -x TESHT_REALENV_FLAGS=${TESHT_REALENV_FLAGS:+$TESHT_REALENV_FLAGS:}$work_/realenv
   tesht.testFile $filename "$runRegexp_" $jobs >"$work_"/out 2>"$work_"/err && rc=$? || rc=$?
   cat -- "$work_"/out
   cat -- "$work_"/err >&2
   local after_
   after_=$(tesht.cacheKey $filename "$runRegexp_" $jobs)
-  if (( rc == 0 && PassCountT - pc0 == TestCountT - tc0 )) && [[ "$after_" == "$key_" && ! -e $work_/realenv ]]; then
+  if (( rc == 0 && PassCountT - pc0 == TestCountT - tc0 )) && [[ "$after_" == "$key_" ]]; then
     echo "$(( TestCountT - tc0 )) $(( PassCountT - pc0 )) $(( SkipCountT - sc0 ))" >"$work_"/cnt
     mv -T -- "$work_" $entry 2>/dev/null || rm -rf -- "$work_"  # an existing entry stays
   else
@@ -1516,8 +1433,7 @@ while (( $# )); do
     --cache)
       CacheT=1
       CacheDirT=${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/tesht
-      [[ $CacheDirT != *$NL* && $CacheDirT != *:* ]] ||  # ':' separates TESHT_REALENV_FLAGS
-        { echo 'tesht: --cache: the cache path holds a newline or a colon; running uncached' >&2; CacheT=0; }
+      [[ $CacheDirT != *$NL* ]] || { echo 'tesht: --cache: the cache path holds a newline; running uncached' >&2; CacheT=0; }
       TeshtPathT=$(realpath -- ${BASH_SOURCE[0]})
       shift
       ;;
