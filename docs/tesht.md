@@ -251,7 +251,9 @@ when writing outside a temp dir.
 
 Each test gets its own global git config (`Test <test@example.com>`, signing
 off, default branch `main`), no system config, no terminal credential prompt,
-no `SSH_AUTH_SOCK` and none of the caller's git environment variables. Repo
+no `SSH_AUTH_SOCK` and none of the caller's git variables that supply identity,
+config, credentials or behavior (tracing, transport, editor and pager variables
+pass through). Repo
 config and whatever the test sets still win, and `git config --global` writes
 stay in that test. A test that needs the caller's exported values calls
 `tesht.RealEnv`; `--cache` then does not store that file. `TESHT_NO_ISOLATE=1`

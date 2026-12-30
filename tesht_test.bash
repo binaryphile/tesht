@@ -3471,6 +3471,7 @@ test_Main_restores_a_sourcing_callers_kept_values() {
 test_cli_cache_never_stores_a_RealEnv_file() {
   local -A case1=([name]='a direct call' [file]=direct_test.bash)
   local -A case2=([name]='a nested run'  [file]=outer_test.bash)
+  local -A case3=([name]='two calls under noclobber' [file]=noclobber_test.bash)
 
   subtest() {
     local casename=$1
@@ -3484,6 +3485,7 @@ test_cli_cache_never_stores_a_RealEnv_file() {
     echo 'test_direct() { tesht.RealEnv; echo direct >>$Runs; }' >$dir/repo/direct_test.bash
     echo 'test_inner() { tesht.RealEnv; echo inner >>$Runs; }' >$dir/repo/inner.bash
     echo 'test_outer() { $TeshtBin --cache inner.bash >/dev/null || return 1; echo outer >>$Runs; }' >$dir/repo/outer_test.bash
+    printf '%s\n' 'set -o noclobber' 'test_one() { tesht.RealEnv; }' 'test_two() { tesht.RealEnv; }' >$dir/repo/noclobber_test.bash
     echo 'test_control() { echo control >>$Runs; }' >$dir/repo/control_test.bash
     local -a plain=( "${TopLevelT[@]}" -u TESHT_NO_ISOLATE -u TESHT_REALENV_FLAGS
       GIT_CONFIG_GLOBAL=/dev/null XDG_CACHE_HOME=$dir/cache Runs=$dir/runs TeshtBin=$TESHT_PATHT )
@@ -3503,4 +3505,47 @@ test_cli_cache_never_stores_a_RealEnv_file() {
   }
 
   tesht.Run ${!case@}
+}
+
+# test_cli_cache_runs_uncached_under_an_unlistable_path guards UC-2 1: a cache
+# path that TESHT_REALENV_FLAGS cannot list (':' separates it) is not used, with a
+# warning, so a marked file is never stored.
+test_cli_cache_runs_uncached_under_an_unlistable_path() {
+  ## arrange
+  local dir
+  tesht.MktempDir dir || return 128
+  cacheRepo $dir
+
+  ## act
+  local firstLines secondLines rc
+  firstLines=$(cd $dir/repo && XDG_CACHE_HOME=$dir/a:b $TESHT_PATHT --cache a_test.bash 2>&1) || :
+  secondLines=$(cd $dir/repo && XDG_CACHE_HOME=$dir/a:b $TESHT_PATHT --cache a_test.bash 2>&1) && rc=$? || rc=$?
+
+  ## assert
+  local warnLines runs_
+  warnLines=$(grep -- '--cache:' <<<$secondLines)
+  runs_=$(runCount $dir)
+  tesht.Softly <<'  END'
+    tesht.AssertRC $rc 0
+    tesht.AssertGot "$warnLines" 'tesht: --cache: the cache path holds a newline or a colon; running uncached'
+    tesht.AssertGot $runs_ 2
+  END
+}
+
+# test_writeTestConfig_without_a_run_directory guards UC-5 2e's fallback: with no
+# run directory the config is a private file of its own, written even where the
+# calling shell has noclobber set.
+test_writeTestConfig_without_a_run_directory() {
+  ## act
+  local gotLines
+  gotLines=$(env -u TESHT_RUN_ID -u TESHT_RUN_DIR bash -c '
+    source "$1" "$1"
+    set -o noclobber
+    tesht.writeTestConfig path name || exit 1
+    stat -c %a -- "$path"
+    git config -f "$path" user.email
+    rm -f -- "$path"' _ $TESHT_PATHT 2>&1)
+
+  ## assert
+  tesht.AssertGot "$gotLines" $'600\ntest@example.com'
 }

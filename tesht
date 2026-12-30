@@ -289,7 +289,7 @@ tesht.RealEnv() {
   local -a flags=()
   IFS=: read -ra flags <<<"${TESHT_REALENV_FLAGS-}"
   for flag in ${flags[@]+"${flags[@]}"}; do
-    : >"$flag" || { tesht.failFlag || :; return 1; }
+    : >>"$flag" || { tesht.failFlag || :; return 1; }
   done
 
   { local xtrace_=$-; set +x; } 2>/dev/null
@@ -818,7 +818,7 @@ tesht.writeTestConfig() {
     '[user]' 'name = Test' 'email = test@example.com' \
     '[commit]' 'gpgsign = false' '[tag]' 'gpgsign = false' \
     '[core]' 'excludesFile = /dev/null' 'attributesFile = /dev/null' \
-    '[init]' 'defaultBranch = main' >"$FILE_"; } 2>/dev/null || return 1
+    '[init]' 'defaultBranch = main' >|"$FILE_"; } 2>/dev/null || { rm -f -- "$FILE_"; return 1; }  # mktemp made it: noclobber
   CONFIG_PATH=$FILE_
 }
 
@@ -1094,7 +1094,8 @@ tesht.childPids() {
 # tesht.runFile runs one file through tesht.testFile, or, under --cache, replays
 # a stored passing run of it when its cache key matches. A run is stored only when
 # it passed in full, no test of it called tesht.RealEnv, and the key is the same
-# after the run as before it (nothing it could read changed while it ran). An entry is written into a temp dir inside
+# after the run as before it (nothing it could read changed while it ran). An
+# entry is written into a temp dir inside
 # the cache dir, its counts last, and renamed into place, so a reader never sees a
 # partial entry; a reader that cannot read all of an entry runs the file instead.
 tesht.runFile() {
