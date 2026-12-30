@@ -109,8 +109,10 @@ the file could read has changed, replays them instead of running it, marked
 working directory, the file, its git repo's HEAD, index, tracked changes and
 untracked files, `-j`, `--run`, `TESHT_NO_SKIP` and `TESHT_CACHE_KEY`; the key
 is checked again after the run, so a file edited mid-run is not stored.
-Failures are never stored, and `-x` always runs. Entries live, private to you,
-in `${XDG_CACHE_HOME:-~/.cache}/tesht/` and accumulate; delete it to start over.
+Failures are never stored, nor is a file in which `tesht.RealEnv` ran. `-x`,
+`TESHT_NO_ISOLATE=1` and a cache path holding a `:` or a newline always run.
+Entries live, private to you, in `${XDG_CACHE_HOME:-~/.cache}/tesht/` and
+accumulate; delete it to start over.
 
 Caching is opt-in because the key cannot see what a test reads outside the
 repo's tracked and untracked files: ignored files (build outputs, `.env`), a
