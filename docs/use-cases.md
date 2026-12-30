@@ -22,6 +22,7 @@ What tesht promises its users. How it keeps each promise is in
 | Developer | Replay unchanged passing files from the cache | User goal | UC-2 |
 | Developer | Leave no tmux server behind after a test run | Subfunction | UC-3 |
 | Maintainer | Compare every consumer suite under two teshts | User goal | UC-4 |
+| Developer | Run each test isolated from the developer's git identity, signing and ssh agent | Subfunction | UC-5 |
 
 ## UC-1: Run a suite and read its verdict
 
@@ -81,6 +82,8 @@ ran passed. Reference: [tesht.md](tesht.md).
     results. Rejoins at step 5.
   - 3b. The Developer asks for a run that must execute everything: tesht runs every
     file and replays none. Rejoins at step 4.
+  - 3c. A test in the file asked for the real environment (UC-5 2a): tesht does not
+    store its results. Rejoins at step 5.
   - *a. Caching is not on and the default-on rule is not met: tesht runs every file as
     UC-1 states and keeps nothing.
 - **Technology & Data Variations:** How dependencies are found and keyed, where results
@@ -190,3 +193,91 @@ under each tesht, and reports the differences that reproduce: new reds and other
 changes, plus the unreproduced ones as flaky. It records test names, verdicts and timings
 in a private file and never records test output. Mechanism: [design.md](design.md)
 section "Consumer survey".
+
+## UC-5: Run each test isolated from the developer's git identity, signing and ssh agent
+
+- **Primary Actor:** Developer
+- **Goal:** A test run never prompts the Developer to sign or to unlock a key, and never
+  writes the Developer's name or email into a test repository.
+- **Scope:** tesht
+- **Level:** Subfunction (part of UC-1)
+- **Secondary Actors:** the Test author; the Host's ssh agent and signer (for example
+  1Password).
+- **Trigger:** The Developer runs tesht.
+- **Preconditions:** None. The Developer's environment may configure commit signing, an
+  ssh agent, a git identity and other git settings.
+- **Stakeholders:**
+  - Developer -- wants no signing or agent prompt from a test run, and the real name and
+    email never in a test repository.
+  - Test author -- wants a test that needs the real environment to say so in one call, and
+    wants tests that set their own identity, signing or agent to keep working.
+  - Host -- wants its agent and signer never reached by a test that did not ask.
+- **Main Success Scenario:**
+  1. Developer runs tesht.
+  2. tesht gives every test a test-only git configuration (identity
+     Test / test@example.com, signing off) and no ssh agent socket variable, and keeps the
+     caller's values aside.
+  3. Tests commit and tag in their own repositories without reaching the signer or the
+     agent.
+  4. The run ends, and a caller that sourced tesht gets its own environment back.
+- **Extensions:**
+  - 1a. The Developer sets `TESHT_NO_ISOLATE=1` (a suite still adapting):
+    1. tesht warns once on stderr that tests see the developer's identity, signing and
+       agent, applies no isolation, treats a test's request for the real environment as
+       already met, and neither reads nor stores `--cache` entries for that run. Use case
+       ends.
+  - 2a. A test asks for the real environment:
+    1. That test alone gets the caller's exported values back. tesht does not store the
+       results of a file containing such a test (UC-2 3c).
+    - 2a1. The request is made where tesht kept no values (outside a tesht run, as in a
+      shell that sourced tesht without running tests through it): the request fails with
+      a one-line reason, and the test does not continue with the isolated environment.
+  - 2b. A test sets its own identity, signing configuration or agent: its own settings
+    apply.
+  - 2c. A test runs tesht (a nested run): the nested run's tests are isolated too, and
+    asking for the real environment there yields that run's own caller's values. Those are
+    the isolated ones, unless the calling test asked for the real environment before it
+    started the nested run.
+  - 2d. A test writes git configuration at global scope: the write lands in that test's own
+    test-only configuration and reaches neither another test nor the developer's
+    configuration.
+  - 2e. tesht cannot write a test's test-only configuration (in the run's private
+    directory, or in the private temporary file it falls back to): tesht reports that test
+    FATAL with a one-line reason and does not run its body, so no test runs without
+    isolation. No test exercises this extension; review covers it
+    ([design.md](design.md) section "Test environment isolation").
+  - 3a. A test bypasses tesht's environment (`env -i`, its own `GIT_CONFIG_GLOBAL`, or a
+    faked `HOME` it expects git to read): it is outside the guarantee and the Test author's
+    to handle. The documented way to read a faked `HOME`'s configuration is to point
+    `GIT_CONFIG_GLOBAL` at it. A test that instead unsets `GIT_CONFIG_GLOBAL` also reads
+    the developer's XDG git configuration wherever `XDG_CONFIG_HOME` is exported, and a
+    cached result of that test may depend on that configuration.
+- **Minimal Guarantee:** No test that has not asked inherits from tesht's caller:
+
+  - the ssh agent socket variable;
+  - the global or system git configuration;
+  - the git identity and date variables (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `EMAIL`);
+  - command-level git configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and
+    every `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`);
+  - any other git environment variable that supplies configuration, credentials, a
+    credential prompt, hooks or templates, an external diff program, the repository a
+    command acts on, or a format or behavior setting (the variables design.md's
+    git-environment table marks isolate).
+
+  Not covered, and passed through: tracing, git's own installation (`GIT_EXEC_PATH`),
+  network transport (`GIT_SSH*`, `GIT_PROXY_COMMAND`, proxies, SSL trust), and interactive
+  editors and pagers (`GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`). So a default
+  commit or tag never reaches the developer's signer, and an agent lookup through
+  `SSH_AUTH_SOCK` never reaches the developer's agent. tesht never prints, logs or stores
+  the values it keeps aside: it keeps only the exported ones, in its own process memory,
+  where test bodies can read them and no child process, file or later run can.
+- **Not guaranteed** (the Test author's to handle): a test that configures signing itself
+  (a key, `-S`, a repo-local `gpg.ssh.program`), and ssh transport the developer configures
+  outside the agent variable: a host matching an ssh client configuration that names an
+  `IdentityAgent`, or an inherited `GIT_SSH_COMMAND` or `GIT_SSH` that names one. Such a
+  test reaches the developer's credentials only by its own act; that is network or
+  credential work and belongs behind a request for the real environment (2a).
+- **Success Guarantee:** Every commit that a test makes without asking for the real
+  environment, and without its own signing or identity settings, is unsigned with the
+  identity `Test <test@example.com>`, and a caller that sourced tesht has its environment
+  as it was before the run.
