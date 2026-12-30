@@ -219,15 +219,20 @@ tesht.restoreEnv() {
 # the tests (UC-5): it clears every isolated variable and sets the three tesht
 # sets. tesht.test later points GIT_CONFIG_GLOBAL at each test's own config.
 # One unset clears one scope: where a sourcing caller's function has a local of
-# the same name, it uncovers the global one, so each name is unset until it is gone.
+# the same name, it uncovers the global one, so each name is unset once for every
+# scope there can be. localvar_unset is off meanwhile: under it the local stays,
+# unset, and a child gets the value behind it.
 # shellcheck disable=SC9003 # a sourcing caller may run tesht.Main under the default IFS, so it quotes defensively
 tesht.isolateEnv() {
-  local NAME
+  local NAME scope shoptLine_
+  shoptLine_=$(shopt -p localvar_unset) || :  # status 1 when it is off
+  shopt -u localvar_unset
   for NAME in "${IsolatedVarsT[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
-    while declare -p "$NAME" >/dev/null 2>&1; do
-      unset "$NAME" || break  # readonly
+    for (( scope = 0; scope <= ${#FUNCNAME[@]}; scope++ )); do
+      unset -v "$NAME" || break  # readonly
     done
   done
+  eval "$shoptLine_"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 }
 

@@ -3185,6 +3185,8 @@ test_Main_isolates_under_a_callers_local_variables() {
   local -A case3=([name]='locals two calls deep'   [call]='local -x SSH_AUTH_SOCK=/stub; inner() { local -x SSH_AUTH_SOCK=/stub2; tesht.Main "" a_test.bash; }; inner')
   local -A case4=([name]='an assignment on the call' [call]='SSH_AUTH_SOCK=/stub tesht.Main "" a_test.bash')
   local -A case5=([name]='a local config slot'     [call]='local -x GIT_CONFIG_VALUE_0=stub; tesht.Main "" a_test.bash')
+  local -A case6=([name]='a local under localvar_unset' [call]='shopt -s localvar_unset; local -x SSH_AUTH_SOCK=/stub; tesht.Main "" a_test.bash')
+  local -A case7=([name]='a nameref under the name' [call]='unset SSH_AUTH_SOCK; declare -gn SSH_AUTH_SOCK=stays; tesht.Main "" a_test.bash')
 
   subtest() {
     local casename=$1
@@ -3199,7 +3201,7 @@ test_Main_isolates_under_a_callers_local_variables() {
     ## act
     local runLines rc
     runLines=$(cd $dir && "${TopLevelT[@]}" Out=$dir SSH_AUTH_SOCK=/dev-agent GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x.y GIT_CONFIG_VALUE_0=dev-token \
-      bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
+      timeout -k 5 10 bash caller $TESHT_PATHT 2>&1) && rc=$? || rc=$?
 
     ## assert
     local gotLines

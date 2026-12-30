@@ -70,9 +70,13 @@ table below marks isolate. It exports `GIT_CONFIG_GLOBAL=/dev/null` (replaced pe
 below), `GIT_CONFIG_NOSYSTEM=1` and `GIT_TERMINAL_PROMPT=0`, and unsets every other
 isolated name, plus every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` it finds by
 prefix-name expansion (`${!GIT_CONFIG_KEY_@}`, `${!GIT_CONFIG_VALUE_@}`; `compgen` is not
-available in every bash build). Each name is unset until `declare -p` no longer finds it:
-where a sourcing caller's function has a local of that name, or puts an assignment in front
-of the `tesht.Main` call, one `unset` only uncovers the outer variable. A name the sourcing
+available in every bash build). Each name is unset once for every
+scope that can hold it, `${#FUNCNAME[@]}` plus one times: where a sourcing
+caller's function has a local of that name, or puts an assignment in front of the
+`tesht.Main` call, one `unset` only uncovers the outer variable. The bound also ends the
+loop where unsetting never removes the name, as with a nameref. `localvar_unset` is off
+for these unsets and put back after them: under it a caller's local stays in place, unset,
+and a child process gets the value of the variable behind it. A name the sourcing
 shell made readonly cannot be unset: bash says so on stderr, and that value stays.
 
 - Leaving the slots exported after unsetting `GIT_CONFIG_COUNT` would keep a token injected
